@@ -210,6 +210,80 @@ GSPLAT_REF_STOP_REFINE = 15000       # default strategy: densify (split/clone/pr
 GSPLAT_MCMC_REF_STOP_REFINE = 25000  # MCMC strategy: relocate/add Gaussians until here
 
 
+def splat_opacity_scale_stats(ply_path):
+    """One-line opacity / size summary of a 3DGS PLY (binary little-endian), for the
+    job log: a see-through splat shows up as a low median opacity, a dotted one as
+    a small median scale. Returns None if the file has no opacity/scale columns."""
+    import numpy as np
+    types = {"float": "<f4", "float32": "<f4", "double": "<f8", "float64": "<f8",
+             "uchar": "u1", "uint8": "u1", "char": "i1", "int8": "i1", "short": "<i2",
+             "int16": "<i2", "ushort": "<u2", "uint16": "<u2", "int": "<i4", "int32": "<i4",
+             "uint": "<u4", "uint32": "<u4"}
+    props, n, header_len = [], 0, 0
+    with open(ply_path, "rb") as f:
+        in_vertex = False
+        for raw in f:
+            header_len += len(raw)
+            line = raw.decode("ascii", "ignore").strip()
+            if line.startswith("format") and "binary_little_endian" not in line:
+                return None
+            if line.startswith("element "):
+                in_vertex = line.split()[1] == "vertex"
+                if in_vertex:
+                    n = int(line.split()[2])
+            elif line.startswith("property ") and in_vertex:
+                _, t, name = line.split()[:3]
+                if t == "list":
+                    return None
+                props.append((name, types[t]))
+            elif line == "end_header":
+                break
+    names = [p[0] for p in props]
+    if not n or "opacity" not in names or "scale_0" not in names:
+        return None
+    v = np.memmap(ply_path, dtype=np.dtype(props), mode="r", offset=header_len, shape=(n,))
+    o = 1.0 / (1.0 + np.exp(-np.asarray(v["opacity"], np.float64)))
+    s = np.exp(np.max(np.stack([np.asarray(v[f"scale_{i}"], np.float64) for i in range(3)]), axis=0))
+    return (f"{n:,} Gaussians; opacity median {np.median(o):.3f}, below 0.1: {(o < 0.1).mean():.0%}, "
+            f"above 0.5: {(o > 0.5).mean():.0%}; largest-axis scale median {np.median(s):.4g}, "
+            f"90th percentile {np.percentile(s, 90):.4g} (scene units)")
+
+
+def gsplat_mcmc_metric_args(sparse_dir):
+    """MCMC noise for gsplat simple_trainer with --no-normalize-world-space that
+    matches splatfacto-mcmc on the same metric data.
+
+    Both use gsplat's MCMCStrategy with noise_lr 5e5, and the position noise is
+    noise_lr x (current means learning rate) x covariance. nerfstudio's means lr is
+    1.6e-4; simple_trainer's is 1.6e-4 x scene_scale (Runner.scene_scale = 1.1 x
+    the largest camera distance from the mean camera position). In a metric scene
+    (scene_scale ~44 for a Rooster drive) the noise is that many times stronger
+    than in splatfacto-mcmc, low-opacity Gaussians keep being scattered, and the
+    result is blurry. Both decay the means lr by 100x over the run, so
+    noise_lr / scene_scale gives the same noise as splatfacto-mcmc at every step.
+    scale_reg / opacity_reg are 0.01 in both and stay. (gsplat's DefaultStrategy
+    injects no noise and scales its thresholds by scene_scale, so gsplat-depth is
+    unaffected.)
+    Returns (scene_scale, noise_lr)."""
+    import numpy as np
+    import pycolmap
+    rec = pycolmap.Reconstruction(sparse_dir)
+    C = []
+    for img in rec.images.values():
+        cfw = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
+        R = np.asarray(cfw.rotation.matrix())
+        t = np.asarray(cfw.translation).reshape(3)
+        C.append(-R.T @ t)
+    if len(C) < 2:
+        raise ValueError(f"{len(C)} images in {sparse_dir}")
+    C = np.asarray(C)
+    # As gsplat's Parser (normalize=False) and Runner: 1.1 x max distance from the mean.
+    s = 1.1 * float(np.max(np.linalg.norm(C - C.mean(axis=0), axis=1)))
+    if not np.isfinite(s) or s <= 0:
+        raise ValueError(f"scene scale {s}")
+    return s, 5e5 / s
+
+
 def gsplat_schedule_args(strategy, max_steps):
     """Return (simple_trainer args, summary) that run gsplat for max_steps with its
     30k-step schedule stretched to match. simple_trainer scales max_steps, the
@@ -967,8 +1041,18 @@ if __name__ == "__main__":
                     colmap_zip_found = True
                     log.info(f"Detected pre-extracted COLMAP reconstruction directory: {config['FILENAME']}")
                 else:
-                    log.warning(f"Folder {config['FILENAME']} has no images/ + sparse/ "
-                                f"(or colmap/images + colmap/sparse); not a COLMAP model")
+                    # Without reconstruction nothing else produces sparse/0, so training
+                    # would only fail later with "files do not exist at sparse/0".
+                    _items = sorted({f for _r in _roots for f in os.listdir(_r)})
+                    _hint = ("It looks like an image/rig upload (rig_config.json, no sparse/): "
+                             "set RUN_RECON=true (reconstruction) to build the COLMAP model."
+                             if 'rig_config.json' in _items or 'priors.csv' in _items
+                             else "Upload a COLMAP model (images/ + sparse/0/) or set RUN_RECON=true.")
+                    raise RuntimeError(
+                        pipeline.report_error(
+                            706,
+                            f"RUN_RECON=false but folder {config['FILENAME']} has no images/ + sparse/ "
+                            f"(or colmap/images + colmap/sparse) (contents: {_items[:10]}). {_hint}"))
             # Check if a COLMAP model exists directly in DATASET_PATH (already extracted).
             # images/ and sparse/0/ are created empty at startup, so require real files.
             elif any(os.path.isfile(os.path.join(config['DATASET_PATH'], 'sparse', '0', _f))
@@ -2973,6 +3057,29 @@ if __name__ == "__main__":
                     num_gaussians = int(config.get('NUM_GAUSSIANS', '1000000'))
                     # simple_trainer's MCMC options live under Config.strategy
                     args.extend(["--strategy.cap-max", str(num_gaussians)])
+                    # simple_trainer's "mcmc" preset starts every Gaussian at opacity 0.5 and
+                    # 0.1x its 3-nearest-neighbour distance (MCMC paper); splatfacto-mcmc, which
+                    # trains these datasets well, starts at opacity 0.1 and the full distance.
+                    # With LiDAR/SfM points the 0.1x Gaussians start as separated dots, and on
+                    # large captures (each Gaussian seen in few images) they stay small and
+                    # see-through: transparent, featureless splats. Start like splatfacto.
+                    # Tested on a 1,339-image iPhone + X5 capture: no visual change, and 5-17x
+                    # more Gaussians died early (opacity 0.1 is closer to the 0.005 relocation
+                    # threshold), so it is off by default.
+                    if config.get('GSPLAT_MCMC_SPLATFACTO_INIT', 'false').lower() == 'true':
+                        args.extend(["--init_opa", "0.1", "--init_scale", "1.0"])
+                        log.info("gsplat-depth-mcmc: splatfacto initialisation (--init_opa 0.1 --init_scale 1.0)")
+                    # The mcmc preset's opacity_reg (0.01 x mean opacity, every step, on every
+                    # Gaussian): with Adam, a Gaussian that is out of view for ~100 steps loses
+                    # opacity at the full learning rate (0.05 logit/step) until it drops below
+                    # 0.005 and is relocated. On captures where each Gaussian is in few of
+                    # >1,000 images most Gaussians spend long stretches unseen, so the splat
+                    # ends up see-through. GSPLAT_MCMC_OPACITY_REG sets the weight ("default"
+                    # keeps the preset's 0.01).
+                    _op_reg = str(config.get('GSPLAT_MCMC_OPACITY_REG', '0.001')).strip().lower()
+                    if _op_reg not in ("", "default", "none"):
+                        args.extend(["--opacity_reg", _op_reg])
+                        log.info(f"gsplat-depth-mcmc: opacity_reg {_op_reg} (preset 0.01)")
                 if isp_mode == "ppisp":
                     args.extend(["--post_processing", "ppisp", "--batch_size", "1"])
                 elif isp_mode == "bilagrid":
@@ -2980,13 +3087,25 @@ if __name__ == "__main__":
                 # absgrad only exists on gsplat's DefaultStrategy; MCMCStrategy has no such
                 # option and simple_trainer exits with code 2 ("Unrecognized options").
                 if ENABLE_ABSGRAD and model == "default":
-                    args.append("--strategy.absgrad")
+                    # Absolute gradients are larger than the default (signed, cancelling)
+                    # ones; gsplat pairs absgrad with grow_grad2d 0.0008 (4x the 0.0002
+                    # default). Without it nearly every Gaussian passes the threshold.
+                    args.extend(["--strategy.absgrad", "--strategy.grow-grad2d", "0.0008"])
                 elif ENABLE_ABSGRAD:
                     log.info("ENABLE_ABSGRAD ignored: gsplat's MCMC strategy has no absgrad option")
                 # REFINE_POSES: gsplat's per-image pose correction (pose_opt, off by default)
                 if REFINE_POSES:
                     args.append("--pose_opt")
                 log.info(f"GSplat refine poses: {REFINE_POSES}")
+                # GSPLAT_EXTRA_ARGS: extra simple_trainer options for experiments, e.g.
+                # "--init_opa 0.1 --init_scale 1.0". Appended last, so they override the
+                # pipeline's values; passed as a list (no shell), and simple_trainer
+                # rejects unknown options (exit code 2).
+                _extra = config.get('GSPLAT_EXTRA_ARGS', '').strip()
+                if _extra and _extra.lower() != "none":
+                    import shlex as _shlex
+                    args.extend(_shlex.split(_extra))
+                    log.info(f"GSplat extra args (GSPLAT_EXTRA_ARGS): {_shlex.split(_extra)}")
                 pipeline.create_component(
                     name="Train",
                     comp_type=ComponentType.TRAINING,
@@ -3332,7 +3451,10 @@ if __name__ == "__main__":
                     log.info("Bilateral grid not supported with multi-GPU gsplat (requires single GPU), skipping")
                 # absgrad only exists on gsplat's DefaultStrategy (not MCMCStrategy)
                 if ENABLE_ABSGRAD and model == "default":
-                    args.append("--strategy.absgrad")
+                    # Absolute gradients are larger than the default (signed, cancelling)
+                    # ones; gsplat pairs absgrad with grow_grad2d 0.0008 (4x the 0.0002
+                    # default). Without it nearly every Gaussian passes the threshold.
+                    args.extend(["--strategy.absgrad", "--strategy.grow-grad2d", "0.0008"])
                 elif ENABLE_ABSGRAD:
                     log.info("ENABLE_ABSGRAD ignored: gsplat's MCMC strategy has no absgrad option")
                 # REFINE_POSES: gsplat's per-image pose correction (pose_opt, off by default)
@@ -5417,6 +5539,27 @@ if __name__ == "__main__":
                     # Set the image cache to disk if there are a lot of images to prevent OOM
                     if config['MODEL'] not in ("nerfacto", "3dgrt", "3dgut", "faster-gs") and ENABLE_MULTI_GPU == "false":
                         if num_images > GPU_MAX_IMAGES:
+                            # Not for dn-splatter (normal-nerfstudio dataparser): its
+                            # DNSplatterDataManager.next_train always reads cached_train, which
+                            # asserts cache_images != "disk". It keeps the CPU cache, about
+                            # 80 MB per 1440x1920 image (float32 RGB, normals, depth), so large
+                            # datasets need MAX_NUM_IMAGES or more RAM (else OOM, return code -9).
+                            if "normal-nerfstudio" in component.args:
+                                # Cache RGB as uint8 instead of float32 (4x smaller); the model
+                                # converts it (get_gt_img, and _image_as_float in
+                                # dn_model_patched.py). Depth and normals stay float32.
+                                # 1440x1920: ~80 -> ~55 MB per image (1,339 images: ~105 -> ~72 GB;
+                                # the g6e.4xlarge job definition allows 120 GB).
+                                index = component.args.index("normal-nerfstudio")
+                                component.args[index:index] = ["--pipeline.datamanager.cache-images-type", "uint8"]
+                                try:
+                                    with Image.open(image_files[0]) as _im0:
+                                        _mp = _im0.width * _im0.height / 1e6
+                                except Exception:
+                                    _mp = 2.76
+                                # bytes per pixel: RGB 3 + normals 12 + depth 4 + mask 1
+                                log.info(f"dn-splatter: {num_images} images cached in CPU RAM as uint8 RGB + "
+                                         f"float32 depth/normals, ~{num_images * _mp * 20 / 1024:.0f} GB")
                             if "colmap" in component.args:
                                 index = component.args.index("colmap")
                                 if config['MODEL'] != "splatfacto-w-light":
@@ -5558,13 +5701,39 @@ if __name__ == "__main__":
                             _sparse_0 = _root_s0 if _root_has_model or not os.path.exists(_colmap_s0) \
                                 else _colmap_s0
                             log.info(f"gsplat-depth: preparing COLMAP model {_sparse_0}")
+                            if os.path.exists(_sparse_0) and "--strategy.cap-max" in component.args and \
+                                    "--no-normalize-world-space" in component.args and \
+                                    config.get('GSPLAT_MCMC_SCALE_AWARE', 'true').lower() == 'true':
+                                try:
+                                    _s, _nl = gsplat_mcmc_metric_args(_sparse_0)
+                                    component.args.extend(["--strategy.noise-lr", f"{_nl:.6g}"])
+                                    log.info(f"gsplat-depth-mcmc in metric space: scene scale {_s:.2f} multiplies "
+                                             f"gsplat's position lr, so MCMC noise_lr 5e5 -> {_nl:.4g} (same "
+                                             f"position noise as splatfacto-mcmc; GSPLAT_MCMC_SCALE_AWARE=false "
+                                             f"turns this off)")
+                                except Exception as _mcmc_err:
+                                    log.warning(f"gsplat-depth-mcmc: could not compute the metric MCMC settings, "
+                                                f"using gsplat's defaults: {_mcmc_err}")
                             if os.path.exists(_sparse_0):
                                 # Pose-only exports (ARKit poses + LiDAR points3D) have no
                                 # points2D/tracks, so gsplat's depth loss gets no depths.
                                 # Link each image to the points3D it sees (before the image
                                 # names are flattened, so masks still match).
+                                # Depth-sample density (0 = all points / no per-image cap).
+                                def _int_setting(name, default):
+                                    try:
+                                        return int(float(config.get(name, default)))
+                                    except (TypeError, ValueError):
+                                        log.warning(f"{name}={config.get(name)!r} is not a number, using {default}")
+                                        return default
+                                _dmax_pts = _int_setting('GSPLAT_DEPTH_MAX_POINTS', 500000)
+                                _dmax_obs = _int_setting('GSPLAT_DEPTH_MAX_OBS_PER_IMAGE', 6000)
+                                _dcell = max(1, _int_setting('GSPLAT_DEPTH_CELL_PX', 8))
+                                log.info(f"gsplat-depth: depth samples from {_dmax_pts or 'all'} points, "
+                                         f"{_dmax_obs or 'no'} max per image, {_dcell} px cells")
                                 add_projected_observations_for_gsplat(
-                                    _sparse_0, os.path.join(config['DATASET_PATH'], 'masks'), log)
+                                    _sparse_0, os.path.join(config['DATASET_PATH'], 'masks'), log,
+                                    cell_px=_dcell, max_obs_per_image=_dmax_obs, max_points=_dmax_pts)
                                 flatten_images_for_gsplat(image_path, _sparse_0, log)
                                 rebuild_points3d_tracks_for_gsplat(_sparse_0, log)
                                 # gsplat's simple_trainer uses the same log(mean 3-NN distance)
@@ -6445,6 +6614,12 @@ if __name__ == "__main__":
                 )
                 _summary_out = _summary_result.stdout + _summary_result.stderr
                 log.info(f"Splat Summary:\n{_summary_out}")
+                try:
+                    _os_stats = splat_opacity_scale_stats(_summary_ply)
+                    if _os_stats:
+                        log.info(f"Splat opacity/scale: {_os_stats}")
+                except Exception as _os_err:
+                    log.warning(f"Splat opacity/scale stats failed: {_os_err}")
                 # Read gaussian count and SH bands from the PLY header for DynamoDB,
                 # so the metrics don't depend on splat-transform's output format.
                 _splat_metrics = {}

@@ -57,11 +57,16 @@ known poses are used throughout:
    fix the rotation of that transform; the rotation then comes from the camera
    orientations.
 6. Copy only the refined poses into the input model. Its cameras and rigs are
-   unchanged, and per-frame depth maps still match their images.
+   unchanged, and per-frame depth maps still match their images. AtlasMobile scans
+   with too few observations to refine (plain walls) get the pose correction of the
+   refined scans before and after them, interpolated in time
+   (--max-interpolation-gap), never across an ARKit position jump in
+   raw/trajectory.json; left at the input pose they sat 6-15 cm off.
 7. If ARKit depth maps are present, rebuild points3D from them with the refined
    poses, since the input cloud was fused with the old poses: high-confidence
    pixels when raw/iphone/<scan>/confidence.bin is uploaded, no depth edges,
-   masked pixels left out, voxels seen by at least two depth samples.
+   masked pixels left out, voxels (1 to 5 cm) seen by at least two depth samples.
+   The input cloud is kept if the rebuilt one has under 10% of its points.
    Otherwise (or with --no-refuse-lidar) points3D is kept unchanged.
 
 A model without rig files whose views belong to one rig (e.g. Rooster archive B:
@@ -880,27 +885,44 @@ def backproject(rec, image_id, depth, max_depth, color_img=None, mask=None):
     return X_world, rgb
 
 
-def voxel_downsample(xyz, rgb, target, min_count=1):
-    """Average points per voxel, choosing the voxel size so about `target` remain.
-    Voxels with fewer than min_count samples (e.g. one stray depth pixel) are dropped."""
-    def run(size):
-        keys = np.floor(xyz / size).astype(np.int64)
-        _, inv, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
-        inv = inv.ravel()
-        P = np.zeros((len(counts), 3))
-        C = np.zeros((len(counts), 3))
-        np.add.at(P, inv, xyz)
-        np.add.at(C, inv, rgb.astype(float))
-        keep = counts >= min_count
-        return P[keep] / counts[keep, None], (C[keep] / counts[keep, None]).astype(np.uint8)
+VOXEL_SIZES_M = (0.01, 0.0125, 0.015, 0.02, 0.025, 0.03, 0.04, 0.05)
 
-    size = 0.01
-    for _ in range(4):  # surface samples: count ~ 1 / size^2
-        P, C = run(size)
-        if abs(len(P) - target) < 0.1 * target:
-            break
-        size *= np.sqrt(len(P) / max(target, 1))
-    return P, C, size
+
+def voxel_downsample(xyz, rgb, target, min_count=1, sizes=VOXEL_SIZES_M):
+    """Average points per voxel. Voxels with fewer than min_count samples (e.g. one stray
+    depth pixel) are dropped. The voxel edge comes from `sizes` (model units: metres for
+    ARKit depth): the size that keeps the most voxels when even that is no more than
+    `target` (the depth maps cover less than the input cloud did), else the size at or
+    above it whose count is closest to `target`.
+
+    With min_count > 1 the kept count is not monotonic in the size: below the samples' own
+    spacing most voxels hold a single sample. An open-ended search on it ran away on an
+    AtlasMobile export whose input cloud came from twice as many frames as it had depth
+    maps (1.69 M samples, 718 k target): 3 um voxels, 41 points. Returns (P, C, size)."""
+    if len(xyz) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3), np.uint8), float(sizes[0])
+    lo = xyz.min(axis=0)
+
+    def groups(size):
+        k = np.floor((xyz - lo) / size).astype(np.int64)
+        if int(k.max()) < (1 << 21):  # one int64 key per voxel
+            key = (k[:, 0] << 42) | (k[:, 1] << 21) | k[:, 2]
+            _, inv, counts = np.unique(key, return_inverse=True, return_counts=True)
+        else:
+            _, inv, counts = np.unique(k, axis=0, return_inverse=True, return_counts=True)
+        return inv.ravel(), counts
+
+    kept = [int((groups(s)[1] >= min_count).sum()) for s in sizes]
+    best = int(np.argmax(kept))
+    if kept[best] > target:
+        best = min(range(best, len(sizes)), key=lambda i: abs(kept[i] - target))
+    size = float(sizes[best])
+    inv, counts = groups(size)
+    n = len(counts)
+    P = np.stack([np.bincount(inv, weights=xyz[:, d], minlength=n) for d in range(3)], axis=1)
+    C = np.stack([np.bincount(inv, weights=rgb[:, d].astype(float), minlength=n) for d in range(3)], axis=1)
+    keep = counts >= min_count
+    return P[keep] / counts[keep, None], (C[keep] / counts[keep, None]).astype(np.uint8), size
 
 
 def load_confidence(dataset, depth_path, depth_shape, rotation):
@@ -1022,9 +1044,11 @@ def lidar_scale(rec, lidar, dataset, args, edge_rel=0.03, min_image_samples=30, 
             "iqr": (float(np.percentile(r, 25)), float(np.percentile(r, 75)))}
 
 
-def refuse_lidar(pycolmap, out, original, dataset, image_dir, args, lidar):
+def refuse_lidar(pycolmap, out, original, dataset, image_dir, args, lidar, frames=None):
     """Rebuild points3D from the ARKit depth maps with the refined poses (lidar: prepare_lidar()).
-    Returns a dict for the report (status 'refused' or the reason it was skipped)."""
+    frames: ids of the frames whose poses fit the refined geometry; depth maps of other frames
+    (still at the input pose) are left out. Returns a dict for the report (status 'refused' or
+    the reason it was skipped)."""
     import cv2
     from scipy.spatial import cKDTree
 
@@ -1032,6 +1056,14 @@ def refuse_lidar(pycolmap, out, original, dataset, image_dir, args, lidar):
         return {"status": "skipped", "reason": lidar.get("reason", "no depth maps"),
                 **({"rotation_scores_m": lidar["rotation_scores_m"]} if "rotation_scores_m" in lidar else {})}
     maps, rotation = lidar["maps"], lidar["rotation"]
+    if frames is not None:
+        left_out = sorted(out.images[i].name for _, i in maps if out.images[i].frame_id not in frames)
+        maps = [(p, i) for p, i in maps if out.images[i].frame_id in frames]
+        if left_out:
+            log(f"Leaving {len(left_out)} depth maps out of the re-fused cloud (their frames keep the input "
+                f"pose): {', '.join(left_out)}")
+        if not maps:
+            return {"status": "skipped", "reason": "no depth map belongs to a refined frame"}
     old = np.array([p.xyz for p in original.points3D.values()]) if original.num_points3D() else None
     mask_dir = find_dir(dataset, "masks", "colmap/masks")
 
@@ -1064,18 +1096,26 @@ def refuse_lidar(pycolmap, out, original, dataset, image_dir, args, lidar):
 
     info = {"status": "refused", "rotation": rotation, "depth_maps": len(maps),
             "confidence_maps": int(n_conf), "raw_points": int(len(xyz)), "points": int(len(P)),
-            "voxel_m": float(voxel)}
+            "target_points": int(target), "voxel_m": float(voxel)}
     if old is not None and len(old):
         d_new = cKDTree(old).query(P[:: max(1, len(P) // 20000)])[0]
         info["median_distance_to_input_cloud_m"] = float(np.median(d_new))
+    # A cloud far sparser than the input would leave training (initialisation and
+    # gsplat-depth's depth loss) almost without points; keep the input cloud then.
+    min_points = max(1000, int(0.1 * target))
+    if len(P) < min_points:
+        return {**info, "status": "skipped",
+                "reason": f"re-fused cloud has {len(P)} points, fewer than {min_points} "
+                          f"(10% of the input's {target})"}
 
     for pid in list(out.points3D.keys()):
         out.delete_point3D(pid)
     for x, c in zip(P, C):
         out.add_point3D(x, pycolmap.Track(), c)
     log(f"Re-fused LiDAR: {len(maps)} depth maps ({n_conf} with confidence), {len(xyz)} samples "
-        f"-> {len(P)} points (voxel {voxel * 100:.1f} cm, >= 2 samples each), median distance to "
-        f"the input cloud {info.get('median_distance_to_input_cloud_m', float('nan')) * 100:.1f} cm")
+        f"-> {len(P)} points (voxel {voxel * 100:.1f} cm, >= 2 samples each; the input cloud has "
+        f"{target}), median distance to the input cloud "
+        f"{info.get('median_distance_to_input_cloud_m', float('nan')) * 100:.1f} cm")
     return info
 
 
@@ -1222,6 +1262,148 @@ def rig_from_config(pycolmap, rec, dataset):
     return rig_rec, info
 
 
+# AtlasMobile (COLMAPExporter.x5ShutterDelay): a 360 shot's frame pose is the ARKit
+# trajectory at the shutter command plus this many seconds.
+X5_SHUTTER_DELAY_S = 1.0
+
+
+def scan_times(dataset, rec, frames=None):
+    """Capture time of the frames of an AtlasMobile upload, from raw/iphone/<scan>/pose.json:
+    a single-image frame (a scan's iPhone image) at the scan's "timestamp"; a 360 shot's frame
+    (tiles named after one scan) at its first capture's "command_timestamp" plus
+    X5_SHUTTER_DELAY_S, the time its pose was taken from the trajectory. frames: only these
+    frame ids. Empty without raw/iphone in the upload."""
+    raw = os.path.join(dataset, "raw", "iphone")
+    times = {}
+    if not os.path.isdir(raw):
+        return times
+    for fid, fr in rec.frames.items():
+        if frames is not None and fid not in frames:
+            continue
+        ids = [d.id for d in fr.data_ids]
+        if not ids or any(i not in rec.images for i in ids):
+            continue
+        stems = {os.path.splitext(os.path.basename(rec.images[i].name))[0] for i in ids}
+        if len(stems) != 1:
+            continue
+        try:
+            with open(os.path.join(raw, stems.pop(), "pose.json")) as f:
+                j = json.load(f)
+            if len(ids) == 1:
+                times[fid] = float(j["timestamp"])
+            else:
+                times[fid] = float(j["insta360_captures"][0]["command_timestamp"]) + X5_SHUTTER_DELAY_S
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+    return times
+
+
+def rigid_matrix(T):
+    M = np.eye(4)
+    M[:3, :3] = np.asarray(T.rotation.matrix())
+    M[:3, 3] = np.asarray(T.translation)
+    return M
+
+
+def trajectory_jumps(dataset, min_step=0.03, min_speed=1.5):
+    """Times of ARKit position jumps in an AtlasMobile upload's raw/trajectory.json (60 Hz,
+    "transform" as a list of columns): a move of over min_step between consecutive samples
+    that would need min_speed m/s (walking moves about 0.3 cm per sample). ARKit corrects
+    its world this way when it relocalises (50 cm in one session), so poses on the two sides
+    have different errors. Empty without a trajectory."""
+    try:
+        with open(os.path.join(dataset, "raw", "trajectory.json")) as f:
+            poses = json.load(f)["poses"]
+        t = np.array([float(p["timestamp"]) for p in poses])
+        C = np.array([np.asarray(p["transform"], float)[3, :3] for p in poses])
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return []
+    if len(t) < 2:
+        return []
+    dt = np.diff(t)
+    step = np.linalg.norm(np.diff(C, axis=0), axis=1)
+    jump = (dt > 1e-6) & (step > min_step) & (step > min_speed * dt)
+    return [(float(t[i + 1]), float(step[i])) for i in np.nonzero(jump)[0]]
+
+
+def interpolate_frames(pycolmap, rec, out, refined_frames, times, max_gap_s, jumps=(),
+                       max_disagreement=0.25, max_disagreement_deg=2.0, rig_penalty_s=3.0):
+    """Poses for frames bundle adjustment could not refine (too few observations), from the
+    refined frames captured just before and after them. A refined pose is the input pose moved
+    by a correction (ARKit drift, and the path's change of size with the LiDAR scale) that
+    changes slowly along the walk, so the correction W = refined^-1 * input (input world to
+    refined world) is interpolated in time: rotation slerp, translation lerp. Left at its input
+    pose, such a frame sat about 20 cm off the refined geometry on an AtlasMobile session.
+    The neighbours are refined frames with a capture time (`times`, scan_times), on each side
+    the nearest single-image frame (an iPhone image) not more than max_gap_s away. A rig frame
+    (a 360 shot) is taken instead when it is more than rig_penalty_s nearer in time, or when the
+    side has no usable iPhone image: its pose is the reference camera's, so its correction is the
+    same quantity, but it carries the rig's remaining mount error (0.2-0.4 deg on AtlasMobile
+    sessions, worth about 3 s of drift). In a 2.5 s scan rhythm iPhone neighbours are better
+    (1.0 vs 1.6 cm when hiding refined frames); where iPhone images are 10-30 s apart the
+    nearer 360 shot is (1.6 vs 3.3 cm). An ARKit position jump (`jumps`, trajectory_jumps)
+    changes the correction at once, so a neighbour across one isn't used; with one neighbour
+    left, its correction is taken as is. Neighbours whose corrections disagree at the frame's
+    camera by more than max_disagreement (model units) or max_disagreement_deg (an undetected
+    jump) are not used either. Writes the poses into `out` and returns {frame_id: (pose, gap_s)}."""
+    from scipy.spatial.transform import Rotation, Slerp
+    jump_times = [j[0] for j in jumps]
+
+    refs = []  # (time, correction, is a rig frame)
+    for f in refined_frames:
+        if f in times and f in out.frames and has_pose(out.frames[f]) and has_pose(rec.frames[f]):
+            W = np.linalg.inv(rigid_matrix(out.frames[f].rig_from_world)) @ rigid_matrix(rec.frames[f].rig_from_world)
+            refs.append((times[f], W, len(rec.frames[f].data_ids) > 1))
+    refs.sort(key=lambda x: x[0])
+
+    def pick(t, side):
+        """Nearest usable reference on one side of time t (None if there is none)."""
+        if side < 0:
+            cands = [r for r in reversed(refs) if r[0] <= t]
+        else:
+            cands = [r for r in refs if r[0] >= t]
+        cands = [r for r in cands if abs(r[0] - t) <= max_gap_s and not any(
+            min(r[0], t) < j <= max(r[0], t) for j in jump_times)]
+        single = next((r for r in cands if not r[2]), None)
+        rig = next((r for r in cands if r[2]), None)
+        if single is None:
+            return rig
+        if rig is not None and abs(rig[0] - t) + rig_penalty_s < abs(single[0] - t):
+            return rig
+        return single
+
+    done = {}
+    for f in sorted(times):
+        if f in refined_frames or f not in out.frames or not has_pose(rec.frames[f]):
+            continue
+        t = times[f]
+        a, b = pick(t, -1), pick(t, +1)
+        if a is None and b is None:
+            continue
+        a = a[:2] if a is not None else None
+        b = b[:2] if b is not None else None
+        Pin = rigid_matrix(rec.frames[f].rig_from_world)
+        if a is not None and b is not None:
+            (ta, Wa), (tb, Wb) = a, b
+            cc = np.append(-Pin[:3, :3].T @ Pin[:3, 3], 1.0)  # the frame's input camera centre
+            if (np.linalg.norm((Wa @ cc - Wb @ cc)[:3]) > max_disagreement
+                    or rotation_deg(Wa[:3, :3] @ Wb[:3, :3].T) > max_disagreement_deg):
+                continue
+            w = 0.0 if tb == ta else (t - ta) / (tb - ta)
+            W = np.eye(4)
+            W[:3, :3] = Slerp([0.0, 1.0], Rotation.from_matrix([Wa[:3, :3], Wb[:3, :3]]))([w]).as_matrix()[0]
+            W[:3, 3] = (1 - w) * Wa[:3, 3] + w * Wb[:3, 3]
+            gap = max(t - ta, tb - t)
+        else:
+            tn, W = a if a is not None else b
+            gap = abs(t - tn)
+        P = Pin @ np.linalg.inv(W)
+        pose = pycolmap.Rigid3d(pycolmap.Rotation3d(P[:3, :3]), P[:3, 3])
+        out.frames[f].rig_from_world = pose
+        done[f] = (pose, float(gap))
+    return done
+
+
 def to_input_layout(pycolmap, rec_in, refined, new_points=False):
     """The input model (one frame per image) with the image poses of `refined`, a
     rig model from rig_from_config with the same image IDs. Each input frame holds
@@ -1299,6 +1481,11 @@ def main():
                          "to this many degrees (else the rotation comes from the camera orientations)")
     ap.add_argument("--no-rig-config", dest="rig_config", action="store_false",
                     help="Do not group the images into rig frames from rig_config.json")
+    ap.add_argument("--max-interpolation-gap", type=float, default=15.0,
+                    help="AtlasMobile scans bundle adjustment cannot refine get their pose correction "
+                         "interpolated from the refined scans before and after them, if both are within "
+                         "this many seconds; otherwise they keep the input pose and their depth map is "
+                         "left out of the re-fused cloud")
     ap.add_argument("--keep-work", action="store_true")
     args = ap.parse_args()
 
@@ -1493,6 +1680,32 @@ def main():
     if mismatch > 0.1:
         finish("kept_original", f"rig changed during refinement (pose mismatch {mismatch:.3f} deg)")
         return
+    # Frames that could not be refined move with the refined frames captured around them
+    # (AtlasMobile scans), instead of staying at their input pose.
+    interp = {}
+    try:
+        jumps = trajectory_jumps(args.dataset)
+        if jumps:
+            report["arkit_jumps"] = [{"time": t, "step": s} for t, s in jumps]
+            log(f"ARKit position jumps in raw/trajectory.json: {len(jumps)} (largest "
+                f"{100 * max(s for _, s in jumps):.0f} cm); frames are not interpolated across them")
+        interp = interpolate_frames(pycolmap, rec, out, update_frames, scan_times(args.dataset, rec),
+                                    args.max_interpolation_gap, jumps=jumps)
+    except Exception as e:  # diagnostics only: those frames keep the input pose
+        log(f"Interpolating the poses of unrefined frames failed ({e}); they keep the input pose")
+    if interp:
+        moves = {}
+        for f, (pose, gap) in interp.items():
+            name = rec.images[[d.id for d in rec.frames[f].data_ids][0]].name
+            Pi, Po = rigid_matrix(rec.frames[f].rig_from_world), rigid_matrix(pose)
+            moves[name] = {"gap_s": gap, "shift": float(np.linalg.norm(
+                Pi[:3, :3].T @ Pi[:3, 3] - Po[:3, :3].T @ Po[:3, 3]))}
+        report["interpolated_frames"] = moves
+        log(f"Interpolated the poses of {len(interp)} frames that could not be refined, from the refined "
+            f"scans before and after them (at most {max(g for _, g in interp.values()):.1f} s away); they moved "
+            f"{np.median([m['shift'] for m in moves.values()]):.4f} median from the input pose: "
+            + ", ".join(sorted(moves)))
+    posed_frames = set(update_frames) | set(interp)
     # 360 shots vs the image of the same capture: a mount error is common to all shots,
     # a timing error differs from shot to shot.
     try:
@@ -1549,7 +1762,8 @@ def main():
     # points for its depth loss; every model uses them for initialization).
     if args.refuse_lidar:
         try:
-            report["lidar_refusion"] = refuse_lidar(pycolmap, out, rec, args.dataset, image_dir, args, lidar)
+            report["lidar_refusion"] = refuse_lidar(pycolmap, out, rec, args.dataset, image_dir, args, lidar,
+                                                    frames=posed_frames)
         except Exception as e:
             report["lidar_refusion"] = {"status": "skipped", "reason": f"failed: {e}"}
         if report["lidar_refusion"]["status"] != "refused":
@@ -1559,6 +1773,8 @@ def main():
             for fid, frame in out.frames.items():
                 if fid in update_frames and fid in tri.frames and has_pose(tri.frames[fid]):
                     frame.rig_from_world = tri.frames[fid].rig_from_world
+                elif fid in interp:
+                    frame.rig_from_world = interp[fid][0]
 
     # Step 6: write the input model with the refined poses.
     if rec is not rec_in:  # rig frames from rig_config.json: back to the input's layout

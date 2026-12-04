@@ -1837,6 +1837,14 @@ def add_projected_observations_for_gsplat(sparse_0_path, masks_dir, log, cell_px
     see-through gaps). Masked pixels (masks/<image>.png or <stem>.png, black =
     ignore) are skipped. Each kept point becomes a points2D entry linked to it.
 
+    Density (main.py passes GSPLAT_DEPTH_MAX_POINTS / _MAX_OBS_PER_IMAGE / _CELL_PX):
+    max_points random points3D are used (0 = all), at most max_obs_per_image
+    observations per image (0 = no cap), one per cell_px grid cell. Near-field
+    surfaces (e.g. grass next to a UGV) cover large image areas, so the defaults
+    give them roughly one depth sample every 30 px on a 2048 px image; all points,
+    cell_px 4 and a 20000 cap give several times more. Time and memory grow with
+    the number of observations (47M took 16 min for 9672 images).
+
     Does nothing when the model already has observations or has no points.
     Returns the number of observations added.
     """
@@ -1859,7 +1867,7 @@ def add_projected_observations_for_gsplat(sparse_0_path, masks_dir, log, cell_px
 
     rng = np.random.default_rng(seed)
     ids = np.array(sorted(rec.point3D_ids()), dtype=np.int64)
-    if len(ids) > max_points:
+    if max_points and max_points > 0 and len(ids) > max_points:
         ids = np.sort(rng.choice(ids, max_points, replace=False))
     xyz = np.array([rec.points3D[int(p)].xyz for p in ids], dtype=np.float64)
     log.info(f"add_projected_observations_for_gsplat: projecting {len(ids)} of "
@@ -1918,7 +1926,7 @@ def add_projected_observations_for_gsplat(sparse_0_path, masks_dir, log, cell_px
         zmin = cv2.erode(zgrid.reshape(gh, gw), np.ones((3, 3), np.uint8),
                          borderType=cv2.BORDER_CONSTANT, borderValue=float(np.inf)).reshape(-1)
         nearest = nearest[z[nearest] <= (1.0 + occlusion_margin) * zmin[cell[nearest]]]
-        if len(nearest) > max_obs_per_image:
+        if max_obs_per_image and max_obs_per_image > 0 and len(nearest) > max_obs_per_image:
             nearest = rng.choice(nearest, max_obs_per_image, replace=False)
         if len(nearest) == 0:
             n_empty += 1

@@ -50,6 +50,13 @@ from nerfstudio.utils.colors import get_color
 from nerfstudio.utils.rich_utils import CONSOLE
 from sklearn.neighbors import NearestNeighbors
 
+def _image_as_float(image: Tensor) -> Tensor:
+    """Ground-truth image in [0, 1]. With --pipeline.datamanager.cache-images-type uint8
+    the datamanager hands over uint8 images (get_gt_img converts those for the loss;
+    the metrics and eval images read batch["image"] directly)."""
+    return image.float() / 255.0 if image.dtype == torch.uint8 else image
+
+
 def num_sh_bases(degree):
     # https://github.com/nerfstudio-project/nerfstudio/issues/3308#issuecomment-2412923848
     return (degree + 1) ** 2
@@ -777,7 +784,7 @@ class DNSplatterModel(SplatfactoModel):
                 sensor_depth_gt = batch["sensor_depth"]
 
         metrics_dict = {}
-        gt_rgb = gt_img.to(self.device)  # RGB or RGBA image
+        gt_rgb = _image_as_float(gt_img.to(self.device))  # RGB or RGBA image
         predicted_rgb = (
             outputs["rgb"][0, ...] if outputs["rgb"].dim() == 4 else outputs["rgb"]
         )
@@ -841,7 +848,7 @@ class DNSplatterModel(SplatfactoModel):
             A dictionary of metrics.
         """
 
-        gt_rgb = batch["image"].to(self.device)
+        gt_rgb = _image_as_float(batch["image"].to(self.device))
         predicted_rgb = (
             outputs["rgb"][0, ...] if outputs["rgb"].dim() == 4 else outputs["rgb"]
         )

@@ -508,7 +508,12 @@ RUN git clone https://github.com/nadermx/backgroundremover.git \
     && sed -i 's/"torchvision>=0.20.1",/#"torchvision>=0.20.1",/' setup.py \
     && sed -i '/^    "pillow>=9.4.0",$/a \    "cog>=0.14.12",' setup.py \
     && sed -i 's/"hydra-core>=1.3.2",/"hydra-core==1.3.2",/' setup.py \
-    && pip install --no-deps --no-cache-dir -e . \
+    # --no-build-isolation: sam2's pyproject lists torch as a build requirement, so pip's
+    # isolated build env downloaded a second torch (2.15 + CUDA 13 wheels, several GB) and
+    # ran the builder out of disk. SAM2_BUILD_CUDA=0 skips the optional _C extension (hole
+    # filling in mask post-processing); built against that other torch it could not load
+    # anyway, and SAM 2 falls back to skipping that step.
+    && SAM2_BUILD_CUDA=0 pip install --no-deps --no-build-isolation --no-cache-dir -e . \
     && pip install --no-cache-dir hydra-core==1.3.2 cog>=0.14.12 opencv-python matplotlib \
     && pip install --force-reinstall --no-cache-dir 'numpy==1.26.4' \
     && cd ${CODE_PATH}
