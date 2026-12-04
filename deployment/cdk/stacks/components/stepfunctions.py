@@ -205,15 +205,14 @@ class Sfn(Construct):
 
         iam_statement = iam.PolicyStatement(
             effect=iam.Effect.ALLOW,
+            # Only the container role is ever passed (SageMaker training jobs; Batch jobs
+            # take their role from the job definition). iam:CreateRole/PutRolePolicy on
+            # role/* let anything driving this state machine mint an admin role.
             actions=[
                 "iam:PassRole",
-                "iam:CreateRole",
-                "iam:DeleteRole",
-                "iam:GetRole",
-                "iam:PutRolePolicy",
-                "iam:DeleteRolePolicy"
+                "iam:GetRole"
             ],
-            resources=[f"arn:aws:iam::{env.account}:role/*"]
+            resources=[container_role.role_arn]
         )
 
         # Add new statements for Step Functions

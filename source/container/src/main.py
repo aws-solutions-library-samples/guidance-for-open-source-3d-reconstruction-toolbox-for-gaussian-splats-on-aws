@@ -222,14 +222,18 @@ def splat_opacity_scale_stats(ply_path):
     props, n, header_len = [], 0, 0
     with open(ply_path, "rb") as f:
         in_vertex = False
+        n_elements = 0
         for raw in f:
             header_len += len(raw)
             line = raw.decode("ascii", "ignore").strip()
             if line.startswith("format") and "binary_little_endian" not in line:
                 return None
             if line.startswith("element "):
+                n_elements += 1
                 in_vertex = line.split()[1] == "vertex"
                 if in_vertex:
+                    if n_elements > 1:
+                        return None  # vertex data would not start right after the header
                     n = int(line.split()[2])
             elif line.startswith("property ") and in_vertex:
                 _, t, name = line.split()[:3]
@@ -270,6 +274,10 @@ def gsplat_mcmc_metric_args(sparse_dir):
     rec = pycolmap.Reconstruction(sparse_dir)
     C = []
     for img in rec.images.values():
+        # Unregistered images (no pose) raise on cam_from_world and have no camera centre.
+        _hp = getattr(img, "has_pose", True)
+        if not (_hp() if callable(_hp) else _hp):
+            continue
         cfw = img.cam_from_world() if callable(img.cam_from_world) else img.cam_from_world
         R = np.asarray(cfw.rotation.matrix())
         t = np.asarray(cfw.translation).reshape(3)
@@ -5704,16 +5712,22 @@ if __name__ == "__main__":
                             if os.path.exists(_sparse_0) and "--strategy.cap-max" in component.args and \
                                     "--no-normalize-world-space" in component.args and \
                                     config.get('GSPLAT_MCMC_SCALE_AWARE', 'true').lower() == 'true':
-                                try:
-                                    _s, _nl = gsplat_mcmc_metric_args(_sparse_0)
-                                    component.args.extend(["--strategy.noise-lr", f"{_nl:.6g}"])
-                                    log.info(f"gsplat-depth-mcmc in metric space: scene scale {_s:.2f} multiplies "
-                                             f"gsplat's position lr, so MCMC noise_lr 5e5 -> {_nl:.4g} (same "
-                                             f"position noise as splatfacto-mcmc; GSPLAT_MCMC_SCALE_AWARE=false "
-                                             f"turns this off)")
-                                except Exception as _mcmc_err:
-                                    log.warning(f"gsplat-depth-mcmc: could not compute the metric MCMC settings, "
-                                                f"using gsplat's defaults: {_mcmc_err}")
+                                # GSPLAT_EXTRA_ARGS are meant to override the pipeline's values;
+                                # appending here (after them) would silently win over theirs.
+                                if "--strategy.noise-lr" in component.args or "--strategy.noise_lr" in component.args:
+                                    log.info("gsplat-depth-mcmc: noise_lr set in GSPLAT_EXTRA_ARGS, "
+                                             "not scaling it to the scene")
+                                else:
+                                    try:
+                                        _s, _nl = gsplat_mcmc_metric_args(_sparse_0)
+                                        component.args.extend(["--strategy.noise-lr", f"{_nl:.6g}"])
+                                        log.info(f"gsplat-depth-mcmc in metric space: scene scale {_s:.2f} multiplies "
+                                                 f"gsplat's position lr, so MCMC noise_lr 5e5 -> {_nl:.4g} (same "
+                                                 f"position noise as splatfacto-mcmc; GSPLAT_MCMC_SCALE_AWARE=false "
+                                                 f"turns this off)")
+                                    except Exception as _mcmc_err:
+                                        log.warning(f"gsplat-depth-mcmc: could not compute the metric MCMC settings, "
+                                                    f"using gsplat's defaults: {_mcmc_err}")
                             if os.path.exists(_sparse_0):
                                 # Pose-only exports (ARKit poses + LiDAR points3D) have no
                                 # points2D/tracks, so gsplat's depth loss gets no depths.

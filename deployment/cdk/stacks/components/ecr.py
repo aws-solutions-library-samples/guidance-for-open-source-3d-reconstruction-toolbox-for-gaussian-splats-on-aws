@@ -49,7 +49,7 @@ class Ecr(Construct):
             removal_policy=RemovalPolicy.DESTROY,
             empty_on_delete=True,
             #auto_delete_images=True,
-            image_scan_on_push=False,
+            image_scan_on_push=True,
             image_tag_mutability=ecr.TagMutability.MUTABLE
             # Using default encryption (S3-managed keys)
         )
@@ -86,7 +86,10 @@ class Ecr(Construct):
                 "ecr:GetAuthorizationToken"
             ],
             resources=[
-                f"arn:aws:ecr:{env.region}:{env.account}:repository/{ecr_repo_name}"
+                # The caller passes the Repository construct; formatting it into an
+                # f-string produced "repository/<aws_cdk.aws_ecr.Repository object ...>".
+                ecr_repo_name.repository_arn if hasattr(ecr_repo_name, "repository_arn")
+                else f"arn:aws:ecr:{env.region}:{env.account}:repository/{ecr_repo_name}"
             ]
         )
 

@@ -60,8 +60,8 @@ def send_response(event, context, response_status, response_data, physical_resou
             raise ValueError("Invalid or missing ResponseURL")
         
         parsed_url = urlparse(response_url)
-        if parsed_url.scheme not in ('http', 'https'):
-            raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme}. Only HTTP and HTTPS are allowed.")
+        if parsed_url.scheme != 'https':
+            raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme}. Only HTTPS is allowed.")
         
         # Additional validation to prevent malicious URLs
         if not parsed_url.netloc:
@@ -83,8 +83,8 @@ def download_with_progress(url, destination):
     
     # Validate URL scheme for security
     parsed_url = urlparse(url)
-    if parsed_url.scheme not in ('http', 'https'):
-        raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme}. Only HTTP and HTTPS are allowed.")
+    if parsed_url.scheme != 'https':
+        raise ValueError(f"Unsupported URL scheme: {parsed_url.scheme}. Only HTTPS is allowed.")
     
     # Create headers to avoid being blocked
     headers = {

@@ -25,6 +25,7 @@ parameters, and starts the Step Functions state machine execution to orchestrate
 reconstruction workflow. """
 
 import os
+import re
 import json
 import boto3
 from datetime import datetime
@@ -145,6 +146,42 @@ def validate_config(config: dict):
             raise RuntimeError(f"Required configuration property {key} was not found.")
     print("Input validation passed...")
 
+
+# Same UUID format that workflow_complete and the Gradio UI accept
+_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
+
+
+def _validate_s3_path_part(name: str, value) -> None:
+    """Reject S3 key parts that could escape the intended prefix or break the
+    container's local paths: '..' segments, absolute paths, control characters."""
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError(f"Configuration property {name} must be a non-empty string.")
+    if value.startswith('/'):
+        raise RuntimeError(f"Configuration property {name} must be a relative S3 key.")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise RuntimeError(f"Configuration property {name} contains control characters.")
+    if '..' in value.split('/'):
+        raise RuntimeError(f"Configuration property {name} must not contain '..' segments.")
+
+
+def validate_job_fields(config: dict, event_bucket: str) -> None:
+    """Validate values that are used to build S3 URIs, DynamoDB keys and job names."""
+    if not _UUID_RE.match(str(config.get("uuid", ""))):
+        raise RuntimeError("Configuration property uuid must be a UUID.")
+
+    s3_cfg = config.get("s3")
+    if not isinstance(s3_cfg, dict):
+        raise RuntimeError("Configuration property s3 must be an object.")
+    # The job may only read and write the bucket that received the job file;
+    # the Batch/SageMaker roles are scoped to that bucket.
+    if s3_cfg.get("bucketName") != event_bucket:
+        raise RuntimeError("Configuration property s3.bucketName must match the bucket the job file was uploaded to.")
+    for part in ("inputPrefix", "inputKey", "outputPrefix"):
+        _validate_s3_path_part(f"s3.{part}", s3_cfg.get(part))
+    # filename becomes the container's FILENAME (a local path component)
+    if "filename" in config:
+        _validate_s3_path_part("filename", config["filename"])
+
 def lambda_handler(event, context):
     # Get the object from the S3 event and show its content type
     bucket_name = event['Records'][0]['s3']['bucket']['name']
@@ -171,6 +208,7 @@ def lambda_handler(event, context):
 
     # Ensure the required props were configured
     validate_config(json_content)
+    validate_job_fields(json_content, bucket_name)
 
     # generateMesh is the single mesh switch. The removed extractMeshGs setting is
     # still honored as an alias so older requests that set it keep getting a mesh.

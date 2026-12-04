@@ -21,6 +21,8 @@
 # Create an SNS topic to subscribe to when workflow is finished
 resource "aws_sns_topic" "sns_topic" {
   name = "${var.project_prefix}-sns-topic-${var.tf_random_suffix}"
+  # Encrypt at rest with the AWS-managed SNS key (matches the CDK deployment)
+  kms_master_key_id = "alias/aws/sns"
 }
 
 # Subscribe to the sns topic to receive email notification when workflow is complete

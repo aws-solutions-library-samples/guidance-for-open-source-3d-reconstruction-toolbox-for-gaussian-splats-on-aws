@@ -1326,6 +1326,110 @@ def trajectory_jumps(dataset, min_step=0.03, min_speed=1.5):
     return [(float(t[i + 1]), float(step[i])) for i in np.nonzero(jump)[0]]
 
 
+# ARKit corrections at least this large split an AtlasMobile session (relocalised_frames).
+# The AtlasMobile app warns during capture at the same sizes.
+ARKIT_SPLIT_SHIFT_M = 0.20
+ARKIT_SPLIT_YAW_DEG = 1.5
+
+
+def arkit_corrections(dataset, min_step=0.03, min_speed=1.5, merge_s=0.1, context=10):
+    """ARKit's corrections of its world in an AtlasMobile upload's raw/trajectory.json. Each is a
+    run of position jumps (the steps of trajectory_jumps, merged when less than merge_s apart),
+    measured against the path the camera would have taken through the run at the velocity and
+    turn rate of the `context` samples on either side. Returns a list of {"start", "end": ARKit
+    times of the last sample before and the first after the run; "shift": metres; "yaw_deg": the
+    turn about gravity (ARKit's y axis) that ARKit applied}. Apple describes such jumps as world
+    tracking correcting its drift, often when it recognises a place it has seen before. Walking
+    corrections are a few cm and well under a degree; on one session ARKit moved its world by
+    51 cm and 3.4 deg at once, after a 5-minute loop around a truck. Empty without a trajectory."""
+    from scipy.spatial.transform import Rotation
+    try:
+        with open(os.path.join(dataset, "raw", "trajectory.json")) as f:
+            samples = json.load(f)["poses"]
+        t = np.array([float(p["timestamp"]) for p in samples])
+        T = np.array([np.asarray(p["transform"], float).T for p in samples])  # world_from_camera
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return []
+    if len(t) < 3 or T.ndim != 3 or T.shape[1:] != (4, 4):
+        return []
+    keep = np.r_[True, np.diff(t) > 1e-6]
+    t, T = t[keep], T[keep]
+    dt = np.diff(t)
+    step = np.linalg.norm(np.diff(T[:, :3, 3], axis=0), axis=1)
+    runs = []  # [first, last] step index; step i goes from sample i to i + 1
+    for i in np.nonzero((step > min_step) & (step > min_speed * dt))[0]:
+        if runs and t[i] - t[runs[-1][1] + 1] < merge_s:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    out = []
+    for i0, i1 in runs:
+        a, b = i0, i1 + 1
+        lo, hi = max(a - context, 0), min(b + context, len(t) - 1)
+        v, w = [], []
+        if a > lo:
+            v.append((T[a, :3, 3] - T[lo, :3, 3]) / (t[a] - t[lo]))
+            w.append(Rotation.from_matrix(T[lo, :3, :3].T @ T[a, :3, :3]).as_rotvec() / (t[a] - t[lo]))
+        if hi > b:
+            v.append((T[hi, :3, 3] - T[b, :3, 3]) / (t[hi] - t[b]))
+            w.append(Rotation.from_matrix(T[b, :3, :3].T @ T[hi, :3, :3]).as_rotvec() / (t[hi] - t[b]))
+        span = t[b] - t[a]
+        R_pred = T[a, :3, :3] @ Rotation.from_rotvec((np.mean(w, axis=0) if w else np.zeros(3)) * span).as_matrix()
+        c_pred = T[a, :3, 3] + (np.mean(v, axis=0) if v else np.zeros(3)) * span
+        yaw = np.degrees(Rotation.from_matrix(T[b, :3, :3] @ R_pred.T).as_rotvec()[1])
+        out.append({"start": float(t[a]), "end": float(t[b]),
+                    "shift": float(np.linalg.norm(T[b, :3, 3] - c_pred)), "yaw_deg": float(yaw)})
+    return out
+
+
+def frame_scan_name(rec, frame_id):
+    """The AtlasMobile scan a frame belongs to (its images' common file stem, e.g. scan_108), or None."""
+    stems = {os.path.splitext(os.path.basename(rec.images[d.id].name))[0]
+             for d in rec.frames[frame_id].data_ids if d.id in rec.images}
+    return stems.pop() if len(stems) == 1 else None
+
+
+def relocalised_frames(rec, dataset, times, corrections, min_shift=ARKIT_SPLIT_SHIFT_M,
+                       min_yaw_deg=ARKIT_SPLIT_YAW_DEG):
+    """Frames of an AtlasMobile session that a large ARKit correction (arkit_corrections with a
+    shift of at least min_shift or a turn of at least min_yaw_deg) separates from most of the
+    session. The session is cut at each large correction, and the stretch holding the most images
+    is kept. On both sides of such a correction ARKit's poses carry different drift: on a session
+    with a 51 cm / 3.4 deg correction, the frames after it sat 9-11 cm off the LiDAR of the others,
+    undoing the correction did not line them up, and two bundle adjustments of the whole session
+    placed frames up to 1.5 m / 8 deg apart. `times` (scan_times) gives each frame's capture time;
+    frames without one fall back to their scan's iPhone time, and are kept if they have neither.
+    Returns (frame ids to leave out, the large corrections, the stretches as dicts)."""
+    big = [c for c in corrections if c["shift"] >= min_shift or abs(c["yaw_deg"]) >= min_yaw_deg]
+    if not big:
+        return set(), big, []
+    t_of = dict(times)
+    for fid in rec.frames:
+        if fid in t_of:
+            continue
+        name = frame_scan_name(rec, fid)
+        try:
+            with open(os.path.join(dataset, "raw", "iphone", name, "pose.json")) as f:
+                t_of[fid] = float(json.load(f)["timestamp"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    if not t_of:
+        return set(), big, []
+    starts = sorted(c["start"] for c in big)
+    stretch = {fid: int(np.searchsorted(starts, t, side="right")) for fid, t in t_of.items()}
+    stretches = []
+    for k in range(len(starts) + 1):
+        fids = sorted((f for f, s in stretch.items() if s == k), key=lambda f: t_of[f])
+        scans = [frame_scan_name(rec, f) for f in fids]
+        stretches.append({"frames": fids, "images": sum(len(rec.frames[f].data_ids) for f in fids),
+                          "first_scan": scans[0] if scans else None, "last_scan": scans[-1] if scans else None})
+    keep = max(range(len(stretches)), key=lambda k: (stretches[k]["images"], -k))
+    drop = {f for k, s in enumerate(stretches) if k != keep for f in s["frames"]}
+    for k, s in enumerate(stretches):
+        s["kept"] = k == keep
+    return drop, big, stretches
+
+
 def interpolate_frames(pycolmap, rec, out, refined_frames, times, max_gap_s, jumps=(),
                        max_disagreement=0.25, max_disagreement_deg=2.0, rig_penalty_s=3.0):
     """Poses for frames bundle adjustment could not refine (too few observations), from the
@@ -1483,9 +1587,10 @@ def main():
                     help="Do not group the images into rig frames from rig_config.json")
     ap.add_argument("--max-interpolation-gap", type=float, default=15.0,
                     help="AtlasMobile scans bundle adjustment cannot refine get their pose correction "
-                         "interpolated from the refined scans before and after them, if both are within "
-                         "this many seconds; otherwise they keep the input pose and their depth map is "
-                         "left out of the re-fused cloud")
+                         "from the refined scans captured within this many seconds before and after them "
+                         "(interpolated between both, or copied from the one side that has one); with "
+                         "none in range they keep the input pose and their depth map is left out of the "
+                         "re-fused cloud")
     ap.add_argument("--keep-work", action="store_true")
     args = ap.parse_args()
 

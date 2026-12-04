@@ -42,6 +42,8 @@ class BatchConstruct(Construct):
             ecr_repo_uri: str,
             container_role_arn: str,
             random_id: str,
+            s3_bucket_name: str,
+            ddb_table_name: str,
             vpc=None,
             max_vcpus: int = 64,
             **kwargs) -> None:
@@ -51,6 +53,12 @@ class BatchConstruct(Construct):
         self.ecr_repo_uri = ecr_repo_uri
         self.container_role_arn = container_role_arn
         self.random_id = random_id
+        # Least-privilege resource ARNs for the instance and task roles
+        self.s3_bucket_arns = [
+            f"arn:aws:s3:::{s3_bucket_name}",
+            f"arn:aws:s3:::{s3_bucket_name}/*",
+        ]
+        self.ddb_table_arn = f"arn:aws:dynamodb:{env.region}:{env.account}:table/{ddb_table_name}"
         
         # Use provided VPC or create default VPC
         self.vpc = vpc or ec2.Vpc.from_lookup(self, "DefaultVpc", is_default=True)
@@ -170,9 +178,12 @@ class BatchConstruct(Construct):
                     "s3:GetObject",
                     "s3:PutObject",
                     "s3:DeleteObject",
-                    "s3:ListBucket"
+                    "s3:AbortMultipartUpload",
+                    "s3:ListMultipartUploadParts",
+                    "s3:ListBucket",
+                    "s3:GetBucketLocation"
                 ],
-                resources=["*"]
+                resources=self.s3_bucket_arns
             )
         )
         
@@ -188,9 +199,12 @@ class BatchConstruct(Construct):
                     "s3:GetObject",
                     "s3:PutObject",
                     "s3:DeleteObject",
-                    "s3:ListBucket"
+                    "s3:AbortMultipartUpload",
+                    "s3:ListMultipartUploadParts",
+                    "s3:ListBucket",
+                    "s3:GetBucketLocation"
                 ],
-                resources=["*"]
+                resources=self.s3_bucket_arns
             )
         )
         self.task_role.add_to_policy(
@@ -202,7 +216,7 @@ class BatchConstruct(Construct):
                     "logs:PutLogEvents",
                     "logs:DescribeLogStreams"
                 ],
-                resources=["*"]
+                resources=[f"arn:aws:logs:{self.env.region}:{self.env.account}:log-group:*"]
             )
         )
         
@@ -215,7 +229,7 @@ class BatchConstruct(Construct):
                     "dynamodb:PutItem",
                     "dynamodb:GetItem"
                 ],
-                resources=["*"]
+                resources=[self.ddb_table_arn]
             )
         )
 
@@ -273,6 +287,13 @@ chmod 775 /mnt/workspace
                     }
                 ],
                 "userData": encoded_user_data,
+                # Require IMDSv2 tokens; hop limit 1 keeps bridge-mode containers
+                # off the instance metadata endpoint (jobs use jobRoleArn credentials).
+                "metadataOptions": {
+                    "httpEndpoint": "enabled",
+                    "httpTokens": "required",
+                    "httpPutResponseHopLimit": 1
+                },
                 "tagSpecifications": [
                     {
                         "resourceType": "instance",

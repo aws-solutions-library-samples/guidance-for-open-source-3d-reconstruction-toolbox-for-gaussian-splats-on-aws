@@ -11,7 +11,7 @@
     "VIDEO_STOP_TIME": "-1",
     "FILTER_BLURRY_IMAGES": "True",
     "RUN_RECON": "True",
-    "RECON_SOFTWARE_NAME": "glomap",
+    "RECON_SOFTWARE_NAME": "colmap",
     "USE_POSE_PRIOR_COLMAP_MODEL_FILES": "False",
     "USE_POSE_PRIOR_TRANSFORM_JSON": "False",
     "SOURCE_COORD_NAME": "arkit",
@@ -22,7 +22,7 @@
     "MAX_NUM_IMAGES": "300",
     "MODEL": "splatfacto",
     "MAX_STEPS": "30000",
-    "THREED_ISP": "bilagrid",
+    "THREED_ISP": "ppisp",
     "CLEAN_SPLAT": "False",
     "CROP_OUTPUT_BOUNDS": "False",
     "CROP_MODE": "large_scale",
@@ -75,6 +75,6 @@
     "BUNDLE_ADJUST_COLMAP_MODEL": "false",
     "REMOVE_LENS_FLARE": "false",
     "REMOVE_SKY": "false",
-    "ADAPTIVE_FRAME_EXTRACTION": "true",
+    "ADAPTIVE_FRAME_EXTRACTION": "false",
     "ADAPTIVE_FRAME_DENSITY": "auto"
 }

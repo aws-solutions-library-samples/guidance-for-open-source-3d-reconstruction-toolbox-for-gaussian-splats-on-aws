@@ -107,6 +107,7 @@ class S3(Construct):
             encryption=s3.BucketEncryption.S3_MANAGED,
             removal_policy=removal_policy,
             auto_delete_objects=removal_policy == RemovalPolicy.DESTROY,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             cors=[
                 s3.CorsRule(
                     allowed_methods=[
@@ -114,7 +115,8 @@ class S3(Construct):
                         s3.HttpMethods.POST,
                         s3.HttpMethods.PUT
                     ],
-                    allowed_origins=["*"],
+                    # Match the Terraform deployment: browser access only from local tools
+                    allowed_origins=["http://localhost:*", "https://localhost:*"],
                     allowed_headers=["*"],
                     max_age=3000
                 )

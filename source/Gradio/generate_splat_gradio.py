@@ -1715,7 +1715,7 @@ def handle_view_multi(selected_row):
                 if not presigned_url:
                     return (gr.update(value=None), "", gr.update(value=""), "Error generating URL", gr.update(value=None), "", gr.update(value=""))
                 try:
-                    response = requests.get(presigned_url)
+                    response = requests.get(presigned_url, timeout=(10, 300))
                     raw_content = response.content
                     file_data = base64.b64encode(raw_content).decode('utf-8')
                 except Exception as e:
@@ -1810,7 +1810,7 @@ def handle_view_multi(selected_row):
                 if not presigned_url:
                     return (gr.update(value=None), "", gr.update(value=""), "Error generating URL", gr.update(value=None), "", gr.update(value=""))
                 try:
-                    response = requests.get(presigned_url)
+                    response = requests.get(presigned_url, timeout=(10, 300))
                     raw_content = response.content
                     file_data = base64.b64encode(raw_content).decode('utf-8')
                 except Exception as e:
@@ -1865,7 +1865,7 @@ def handle_view_multi(selected_row):
                 if not presigned_url:
                     return (gr.update(value=None), "", gr.update(value=""), "Error generating URL", gr.update(value=None), "", gr.update(value=""))
                 try:
-                    response = requests.get(presigned_url)
+                    response = requests.get(presigned_url, timeout=(10, 300))
                     file_data = base64.b64encode(response.content).decode('utf-8')
                 except Exception as e:
                     return (gr.update(value=None), "", gr.update(value=""), f"Error: {e}", gr.update(value=None), "", gr.update(value=""))
@@ -4651,7 +4651,9 @@ def create_interface():
 if __name__ == "__main__":
     # Disable Hugging Face integration to avoid postMessage errors
     os.environ["GRADIO_ANALYTICS_ENABLED"] = "False"
-    os.environ["GRADIO_SERVER_NAME"] = "0.0.0.0"
+    # Listen on localhost only by default. Set GRADIO_SERVER_NAME=0.0.0.0 to expose the UI
+    # on the network (it has no authentication and holds your AWS credentials).
+    server_name = os.environ.setdefault("GRADIO_SERVER_NAME", "127.0.0.1")
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     
     check_aws_credentials()
@@ -4664,7 +4666,7 @@ if __name__ == "__main__":
     assets_dir = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "assets", "images"))
     temp_3d_cache = os.path.join(tempfile.gettempdir(), "gradio_3d_cache")
     os.makedirs(temp_3d_cache, exist_ok=True)
-    iface.launch(server_name="0.0.0.0", server_port=7861, share=False, allowed_paths=[favorites_dir, temp_3d_cache, assets_dir],
+    iface.launch(server_name=server_name, server_port=7861, share=False, allowed_paths=[favorites_dir, temp_3d_cache, assets_dir],
                  js=playcanvas_js, theme=gr.themes.Ocean(), css=_css,
                  head="""<script src="https://code.playcanvas.com/playcanvas-2.17.0.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>

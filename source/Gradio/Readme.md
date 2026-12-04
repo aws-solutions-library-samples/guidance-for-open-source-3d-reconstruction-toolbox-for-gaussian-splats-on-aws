@@ -55,7 +55,9 @@ Configure the Gradio Application to use the created bucket:
   python generate_splat_gradio.py
   ```
 
-- Open your web browser and navigate to the URL displayed in the terminal (typically `http://127.0.0.1:7860`)
+- Open your web browser and navigate to the URL displayed in the terminal (typically `http://127.0.0.1:7861`)
+
+- The UI listens on `127.0.0.1` only. It has no login and uses your AWS credentials, so if you need to reach it from another machine, prefer an SSH tunnel (`ssh -L 7861:127.0.0.1:7861 <host>`). To listen on all interfaces instead, set `GRADIO_SERVER_NAME=0.0.0.0` before starting it, and restrict the port with a firewall or security group.
 
 ## Interface Components
 

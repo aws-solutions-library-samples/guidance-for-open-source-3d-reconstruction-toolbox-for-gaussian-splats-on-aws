@@ -514,7 +514,7 @@ RUN git clone https://github.com/nadermx/backgroundremover.git \
     # filling in mask post-processing); built against that other torch it could not load
     # anyway, and SAM 2 falls back to skipping that step.
     && SAM2_BUILD_CUDA=0 pip install --no-deps --no-build-isolation --no-cache-dir -e . \
-    && pip install --no-cache-dir hydra-core==1.3.2 cog>=0.14.12 opencv-python matplotlib \
+    && pip install --no-cache-dir hydra-core==1.3.2 'cog>=0.14.12' opencv-python matplotlib \
     && pip install --force-reinstall --no-cache-dir 'numpy==1.26.4' \
     && cd ${CODE_PATH}
 

@@ -78,6 +78,14 @@ chmod 775 /mnt/workspace
   EOF
   )
 
+  # Require IMDSv2 tokens; hop limit 1 keeps bridge-mode containers off the
+  # instance metadata endpoint (jobs use jobRoleArn credentials).
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
   tag_specifications {
     resource_type = "instance"
     tags = {
@@ -109,12 +117,6 @@ resource "aws_iam_role_policy_attachment" "batch_service_role_policy" {
   role       = aws_iam_role.batch_service_role.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSBatchServiceRole"
 }
-
-resource "aws_iam_role_policy_attachment" "batch_service_ecs_policy" {
-  role       = aws_iam_role.batch_service_role.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonECS_FullAccess"
-}
-
 
 
 resource "aws_iam_role_policy" "batch_service_additional_ecs_policy_inline" {
@@ -183,9 +185,15 @@ resource "aws_iam_role_policy" "batch_instance_s3_policy" {
           "s3:GetObject",
           "s3:PutObject",
           "s3:DeleteObject",
-          "s3:ListBucket"
+          "s3:AbortMultipartUpload",
+          "s3:ListMultipartUploadParts",
+          "s3:ListBucket",
+          "s3:GetBucketLocation"
         ]
-        Resource = ["*"]
+        Resource = [
+          aws_s3_bucket.s3_bucket.arn,
+          "${aws_s3_bucket.s3_bucket.arn}/*"
+        ]
       }
     ]
   })
@@ -214,14 +222,54 @@ resource "aws_iam_role" "batch_task_role" {
   })
 }
 
-resource "aws_iam_role_policy_attachment" "batch_task_s3_policy" {
-  role       = aws_iam_role.batch_task_role.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonS3FullAccess"
+# S3 access limited to the solution bucket (replaces AmazonS3FullAccess)
+resource "aws_iam_role_policy" "batch_task_s3_policy" {
+  name = "${var.project_prefix}-batch-task-s3-policy-${var.tf_random_suffix}"
+  role = aws_iam_role.batch_task_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "s3:GetObject",
+          "s3:PutObject",
+          "s3:DeleteObject",
+          "s3:AbortMultipartUpload",
+          "s3:ListMultipartUploadParts",
+          "s3:ListBucket",
+          "s3:GetBucketLocation"
+        ]
+        Resource = [
+          aws_s3_bucket.s3_bucket.arn,
+          "${aws_s3_bucket.s3_bucket.arn}/*"
+        ]
+      }
+    ]
+  })
 }
 
-resource "aws_iam_role_policy_attachment" "batch_task_logs_policy" {
-  role       = aws_iam_role.batch_task_role.name
-  policy_arn = "arn:aws:iam::aws:policy/CloudWatchLogsFullAccess"
+# CloudWatch Logs write access in this account/region (replaces CloudWatchLogsFullAccess)
+resource "aws_iam_role_policy" "batch_task_logs_policy" {
+  name = "${var.project_prefix}-batch-task-logs-policy-${var.tf_random_suffix}"
+  role = aws_iam_role.batch_task_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogGroup",
+          "logs:CreateLogStream",
+          "logs:PutLogEvents",
+          "logs:DescribeLogStreams"
+        ]
+        Resource = "arn:aws:logs:${var.region}:${data.aws_caller_identity.current.account_id}:log-group:*"
+      }
+    ]
+  })
 }
 
 # Add DynamoDB permissions for phase tracking
@@ -239,7 +287,7 @@ resource "aws_iam_role_policy" "batch_task_dynamodb_policy" {
           "dynamodb:PutItem",
           "dynamodb:GetItem"
         ]
-        Resource = "*"
+        Resource = aws_dynamodb_table.ddb_table.arn
       }
     ]
   })
@@ -294,7 +342,6 @@ resource "time_sleep" "iam_propagation" {
 
   depends_on = [
     aws_iam_role_policy_attachment.batch_service_role_policy,
-    aws_iam_role_policy_attachment.batch_service_ecs_policy,
     aws_iam_role_policy.batch_service_additional_ecs_policy_inline,
     aws_iam_role_policy_attachment.spot_fleet_role_policy
   ]

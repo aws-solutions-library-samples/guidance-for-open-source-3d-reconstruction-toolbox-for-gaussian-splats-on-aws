@@ -108,6 +108,8 @@ class GSWorkflowBaseStack(Stack):
             ecr_repo_uri=self.ecr.repository.repository_uri,
             container_role_arn=self.ecr.container_role.role_arn,
             random_id=self.random_id,
+            s3_bucket_name=self.bucket_name,
+            ddb_table_name=self.ddb_table_name,
             max_vcpus=self.batch_max_vcpus
         )
         CfnOutput(self, "BatchJobQueueArn", value=batch.job_queue.ref)
