@@ -25,6 +25,16 @@ iPhone + Insta360 rigs) that are trained as-is (RUN_RECON=false). Such models
 have no 2D-3D tracks, so bundle adjustment needs correspondences first. The
 known poses are used throughout:
 
+0. AtlasMobile uploads (raw/trajectory.json): ARKit sometimes corrects its world
+   all at once, which Apple describes as world tracking correcting its drift, often
+   on recognising a place it has seen before. After a correction of at least
+   --arkit-split-shift (0.2 m) or --arkit-split-yaw (1.5 deg), the poses on its two
+   sides carry different drift that this step cannot reliably reconcile (one session
+   had a 51 cm / 3.4 deg correction: the frames after it sat 9-11 cm off the LiDAR of
+   the others, and two adjustments placed frames up to 1.5 m apart). The session is
+   cut at each such correction and only the part with the most images is kept; the
+   other images are removed from the model (--keep-after-arkit-corrections keeps
+   them). The AtlasMobile app warns during capture at the same sizes.
 1. Extract SIFT features with the model's own intrinsics (and masks, if any).
    With a COLMAP 4 command-line tool on the PATH (the container's colmap),
    extraction and matching run on the GPU and read WebP directly. Otherwise
@@ -44,7 +54,8 @@ known poses are used throughout:
    observations that already agree with the input poses survive, and bundle
    adjustment cannot correct anything larger.
 4. Robust bundle adjustment (Cauchy loss) of the frame poses and points, then
-   drop observations above 8 px and adjust again, then 4 px. Intrinsics and the
+   drop observations above 8 px and adjust again, then 4 px (also after the final
+   adjustment, which can leave a few degenerate points). Intrinsics and the
    rig (sensor_from_rig) stay fixed, so every rig frame (e.g. all tiles of one
    360 shot) moves as one.
 5. Put the result back in the input frame: rotation from the camera
@@ -1332,16 +1343,19 @@ ARKIT_SPLIT_SHIFT_M = 0.20
 ARKIT_SPLIT_YAW_DEG = 1.5
 
 
-def arkit_corrections(dataset, min_step=0.03, min_speed=1.5, merge_s=0.1, context=10):
+def arkit_corrections(dataset, min_step=0.03, min_speed=1.5, min_turn_deg=0.5, merge_s=0.1, context=10):
     """ARKit's corrections of its world in an AtlasMobile upload's raw/trajectory.json. Each is a
-    run of position jumps (the steps of trajectory_jumps, merged when less than merge_s apart),
-    measured against the path the camera would have taken through the run at the velocity and
-    turn rate of the `context` samples on either side. Returns a list of {"start", "end": ARKit
-    times of the last sample before and the first after the run; "shift": metres; "yaw_deg": the
-    turn about gravity (ARKit's y axis) that ARKit applied}. Apple describes such jumps as world
-    tracking correcting its drift, often when it recognises a place it has seen before. Walking
-    corrections are a few cm and well under a degree; on one session ARKit moved its world by
-    51 cm and 3.4 deg at once, after a 5-minute loop around a truck. Empty without a trajectory."""
+    run of jumps between consecutive samples, merged when less than merge_s apart: position steps
+    as in trajectory_jumps, or (60 Hz trajectories) turns more than min_turn_deg above the median
+    turn per sample of the `context` samples around them (a correction about a point near the
+    camera barely moves it). Each run is measured against the path the camera would have taken
+    through it at the velocity and turn rate of the `context` samples on either side. Returns a
+    list of {"start", "end": ARKit times of the last sample before and the first after the run;
+    "shift": metres; "yaw_deg": the turn about gravity (ARKit's y axis) that ARKit applied}.
+    Apple describes such jumps as world tracking correcting its drift, often when it recognises a
+    place it has seen before. Walking corrections are a few cm and well under a degree; on one
+    session ARKit moved its world by 51 cm and 3.4 deg at once, after a 5-minute loop around a
+    truck. Empty without a trajectory."""
     from scipy.spatial.transform import Rotation
     try:
         with open(os.path.join(dataset, "raw", "trajectory.json")) as f:
@@ -1356,8 +1370,13 @@ def arkit_corrections(dataset, min_step=0.03, min_speed=1.5, merge_s=0.1, contex
     t, T = t[keep], T[keep]
     dt = np.diff(t)
     step = np.linalg.norm(np.diff(T[:, :3, 3], axis=0), axis=1)
+    jump = (step > min_step) & (step > min_speed * dt)
+    if np.median(dt) <= 1.0 / 30:  # at 10 Hz (older sessions) a fast turn changes by degrees per sample
+        from scipy.ndimage import median_filter
+        turn = np.degrees(Rotation.from_matrix(np.einsum("nji,njk->nik", T[:-1, :3, :3], T[1:, :3, :3])).magnitude())
+        jump |= turn - median_filter(turn, size=2 * context + 1, mode="nearest") > min_turn_deg
     runs = []  # [first, last] step index; step i goes from sample i to i + 1
-    for i in np.nonzero((step > min_step) & (step > min_speed * dt))[0]:
+    for i in np.nonzero(jump)[0]:
         if runs and t[i] - t[runs[-1][1] + 1] < merge_s:
             runs[-1][1] = i
         else:
@@ -1414,6 +1433,11 @@ def relocalised_frames(rec, dataset, times, corrections, min_shift=ARKIT_SPLIT_S
         except (OSError, ValueError, KeyError, TypeError):
             continue
     if not t_of:
+        return set(), big, []
+    # Only corrections between the first and the last frame split anything (ARKit also turns
+    # its world once while it starts up, before the first scan).
+    big = [c for c in big if min(t_of.values()) < c["start"] < max(t_of.values())]
+    if not big:
         return set(), big, []
     starts = sorted(c["start"] for c in big)
     stretch = {fid: int(np.searchsorted(starts, t, side="right")) for fid, t in t_of.items()}
@@ -1591,6 +1615,14 @@ def main():
                          "(interpolated between both, or copied from the one side that has one); with "
                          "none in range they keep the input pose and their depth map is left out of the "
                          "re-fused cloud")
+    ap.add_argument("--arkit-split-shift", type=float, default=ARKIT_SPLIT_SHIFT_M,
+                    help="AtlasMobile uploads: an ARKit correction in raw/trajectory.json that moves the "
+                         "world by at least this many metres splits the session, and only the part with "
+                         "the most images is kept")
+    ap.add_argument("--arkit-split-yaw", type=float, default=ARKIT_SPLIT_YAW_DEG,
+                    help="... or one that turns it by at least this many degrees")
+    ap.add_argument("--keep-after-arkit-corrections", action="store_true",
+                    help="Keep the frames on the far side of a large ARKit correction")
     ap.add_argument("--keep-work", action="store_true")
     args = ap.parse_args()
 
@@ -1620,6 +1652,51 @@ def main():
     n_obs = int(rec.compute_num_observations())
     report.update(model_dir=model_dir, num_images=len(rec.images), input_observations=n_obs)
     log(f"Model {model_dir}: {len(rec.images)} images, {rec.num_points3D()} points, {n_obs} observations")
+    backup = os.path.join(out_dir, "original")
+
+    # Step 0 (AtlasMobile uploads): a large ARKit correction splits the session; only the part
+    # with the most images goes on. This edits the model on disk, so it holds whatever the
+    # later steps decide.
+    corrections, times0 = [], {}
+    try:
+        corrections = arkit_corrections(args.dataset)
+        times0 = scan_times(args.dataset, rec) if corrections else {}
+    except Exception as e:  # diagnostics only
+        log(f"Reading ARKit corrections from raw/trajectory.json failed: {e}")
+    during = [c for c in corrections
+              if not times0 or min(times0.values()) < c["start"] < max(times0.values())]
+    if during:
+        report["arkit_corrections"] = during
+        top = max(during, key=lambda c: c["shift"])
+        log(f"ARKit corrected its position {len(during)} times during the scans (raw/trajectory.json; largest "
+            f"{100 * top['shift']:.0f} cm, {top['yaw_deg']:+.1f} deg about the vertical)")
+    if during and not args.keep_after_arkit_corrections:
+        try:
+            drop, big, stretches = relocalised_frames(rec, args.dataset, times0, during,
+                                                      args.arkit_split_shift, args.arkit_split_yaw)
+        except Exception as e:
+            drop, big, stretches = set(), [], []
+            log(f"Splitting the session at large ARKit corrections failed ({e}); keeping every frame")
+        names = {rec.images[d.id].name for f in drop for d in rec.frames[f].data_ids if d.id in rec.images}
+        if names:
+            if not os.path.isdir(backup):
+                shutil.copytree(model_dir, backup)
+            from blur_filter import edit_model  # same folder; removes images from a model on disk
+            removed = edit_model(model_dir, fmt, names)
+            rec = pycolmap.Reconstruction(model_dir)
+            rec_in = rec
+            n_obs = int(rec.compute_num_observations())
+            kept = next(s for s in stretches if s["kept"])
+            parts = [f"{s['first_scan']}-{s['last_scan']} ({s['images']} images)"
+                     for s in stretches if not s["kept"] and s["images"]]
+            cuts = [f"{100 * c['shift']:.0f} cm / {c['yaw_deg']:+.1f} deg before {s['first_scan'] or 'the end'}"
+                    for c, s in zip(sorted(big, key=lambda c: c["start"]), stretches[1:])]
+            report["left_out_after_arkit_corrections"] = {
+                "corrections": big, "removed_images": len(removed), "names": sorted(names),
+                "kept": {k: kept[k] for k in ("first_scan", "last_scan", "images")}}
+            log(f"Large ARKit correction ({'; '.join(cuts)}): the poses on either side carry different drift "
+                f"and don't line up, so only {kept['first_scan']}-{kept['last_scan']} ({kept['images']} images) "
+                f"goes on; left out {', '.join(parts)}. --keep-after-arkit-corrections keeps them")
     # A model without rig files but with rig_config.json (Rooster archive B): refine
     # rig frames, so the views of one capture move together; written back below in
     # the input's layout.
@@ -1681,11 +1758,22 @@ def main():
             log(f"Bundle adjustment round {k + 1}: dropped {n_f} observations above {max_err:g} px; "
                 f"mean reprojection error {rounds[-1]['mean_error_px']:.3f} px")
         pycolmap.bundle_adjustment(tri, ba_options(pycolmap, args.refine_intrinsics, loss_scale=1.0))
+        # The last adjustment can leave a few points degenerate without moving the poses: on a
+        # 142-image AtlasMobile session the mean error went from 0.74 px to 1.8e149 px after
+        # "matrix not positive definite" steps, with the robust cost unchanged, and the session
+        # kept its input poses. Drop such observations as each round does.
+        last = limits[-1] if limits else 4.0
+        n_f = filter_observations(pycolmap, tri, last, 1.5)
+        if n_f:
+            log(f"Final bundle adjustment: dropped {n_f} observations above {last:g} px")
         report["ba_rounds"] = rounds
     except Exception as e:
         finish("kept_original", f"bundle adjustment failed: {e}")
         return
     err_after = float(tri.compute_mean_reprojection_error())
+    if not np.isfinite(err_after):
+        finish("kept_original", f"bundle adjustment left a non-finite reprojection error ({err_after})")
+        return
 
     # Only images with enough observations were actually refined. Frames without
     # any such image keep their input pose (BA could not move them, and the

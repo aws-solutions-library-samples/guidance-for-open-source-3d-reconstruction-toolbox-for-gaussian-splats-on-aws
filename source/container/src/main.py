@@ -205,6 +205,44 @@ def splatfacto_schedule_args(model, max_steps):
     return args, summary
 
 
+DN_SPLATTER_STOP_SPLIT_FRACTION = 0.67  # densify until 67% of the run, then a polish phase
+
+
+def dn_splatter_schedule_args(max_steps, absgrad):
+    """Return (ns-train args, summary) for the dn-splatter models (dn-splatter,
+    dn-splatter-big, ags-mesh).
+
+      - stop-split-at: 67% of max_steps at every run length; the last third refines
+        the existing Gaussians without adding new ones.
+      - Runs longer than 30k steps stretch the opacity resets and the learning-rate
+        decay (means, camera-opt, bilateral-grid) by r = max_steps / 30000, like
+        splatfacto_schedule_args. Without that the means learning rate reaches its final
+        value at step 30k, so Gaussians added after that can hardly move.
+      - densify-grad-thresh: dn-splatter keeps splatfacto's 0.0008, which is meant for
+        absolute gradients (use_absgrad, its default). Signed gradients are about 4x
+        smaller, so with absgrad off 0.0008 densified about 4x less than 3DGS; use
+        3DGS's 0.0002 then, as gsplat-depth does.
+    """
+    r = max(1.0, max_steps / SPLATFACTO_REF_STEPS)
+    stop_split_at = int(max_steps * DN_SPLATTER_STOP_SPLIT_FRACTION)
+    reset_alpha_every = int(round(SPLATFACTO_REF_RESET_ALPHA_EVERY * r))
+    lr_decay_steps = int(round(SPLATFACTO_REF_STEPS * r))
+    grad_thresh = "0.0008" if absgrad else "0.0002"
+    args = [
+        "--pipeline.model.stop-split-at", str(stop_split_at),
+        "--pipeline.model.reset-alpha-every", str(reset_alpha_every),
+        "--pipeline.model.use-absgrad", "True" if absgrad else "False",
+        "--pipeline.model.densify-grad-thresh", grad_thresh,
+    ]
+    for group in ("means", "camera-opt", "bilateral-grid"):
+        args.extend([f"--optimizers.{group}.scheduler.max-steps", str(lr_decay_steps)])
+    summary = (f"{max_steps:,} steps (x{r:.2f} of 30k): densify until step {stop_split_at:,}, "
+               f"opacity reset every {reset_alpha_every * 100:,} steps, learning rates decay until "
+               f"step {lr_decay_steps:,}, split threshold {grad_thresh} "
+               f"({'absolute' if absgrad else 'signed'} gradients)")
+    return args, summary
+
+
 GSPLAT_REF_STEPS = 30000             # gsplat simple_trainer's default run length
 GSPLAT_REF_STOP_REFINE = 15000       # default strategy: densify (split/clone/prune) until here
 GSPLAT_MCMC_REF_STOP_REFINE = 25000  # MCMC strategy: relocate/add Gaussians until here
@@ -311,6 +349,97 @@ def gsplat_schedule_args(strategy, max_steps):
                + (f"relocate/add Gaussians until step {stop:,}" if strategy == "mcmc"
                   else f"densify until step {stop:,}, opacity reset every {int(3000 * r):,} steps"))
     return args, summary
+
+
+def gsplat_normal_prior_args(config, sparse_dir, image_dir, train_args, code_dir, log):
+    """Normal priors for gsplat-depth and gsplat-depth-mcmc (patch_gsplat.py patch 6).
+
+    With GSPLAT_NORMAL_LAMBDA > 0 (or --normal_lambda in GSPLAT_EXTRA_ARGS), runs
+    pre_processing/normal_priors.py: dense monocular normal maps (MoGe-2), checked per
+    pixel against the image's depth map (depth/ or depth_images/, the PromptDA-enhanced
+    maps with ENHANCE_DEPTH; GSPLAT_NORMAL_USE_DEPTH_MAPS=false turns this off), else
+    against the normals of the model's points3D (the init cloud: fused LiDAR or SfM
+    points). Pixels nothing checks keep the image's normal at GSPLAT_NORMAL_UNVERIFIED_WEIGHT.
+    The maps go to <DATASET_PATH>/normal_priors/. The trainer then pulls the normals of
+    its rendered depth towards them from GSPLAT_NORMAL_START_STEP on (a step of gsplat's
+    30k-step schedule, stretched with MAX_STEPS like gsplat's other steps).
+    Returns the simple_trainer options to add (the caller also sets GSPLAT_NORMALS=1,
+    which makes gsplat's Parser look the maps up), or None: normal priors off, or the
+    step failed or found too little to check the normals against. Training then runs
+    without them."""
+    def _number(name, default, cast=float):
+        try:
+            return cast(float(config.get(name, default)))
+        except (TypeError, ValueError):
+            log.warning(f"{name}={config.get(name)!r} is not a number, using {default}")
+            return cast(float(default))
+
+    def _given(*names):
+        return any(_a in train_args for _a in names)
+
+    lam = _number('GSPLAT_NORMAL_LAMBDA', '0')
+    lam_given = _given("--normal_lambda", "--normal-lambda")
+    if lam <= 0 and not lam_given:
+        return None
+    start = max(0, _number('GSPLAT_NORMAL_START_STEP', '7000', int))
+    start_given = _given("--normal_start_iter", "--normal-start-iter")
+    max_steps = int(config['MAX_STEPS'])
+    # Runs of 30k steps or fewer keep gsplat's schedule (steps_scaler 1); longer runs
+    # scale every step, the start step too, by MAX_STEPS / 30k.
+    if not start_given and start >= min(max_steps, GSPLAT_REF_STEPS):
+        log.warning(f"gsplat-depth normal priors off: GSPLAT_NORMAL_START_STEP {start} is not before "
+                    f"the end of training (MAX_STEPS {max_steps}), so the normal loss would never start")
+        return None
+    out_dir = os.path.join(config['DATASET_PATH'], 'normal_priors')
+    if os.path.isdir(out_dir):
+        shutil.rmtree(out_dir)  # maps of an earlier run (LOCAL_DEBUG reuses the dataset folder)
+    cmd = [sys.executable, os.path.join(code_dir, 'pre_processing', 'normal_priors.py'),
+           "--model", sparse_dir, "--images", image_dir,
+           "--masks", os.path.join(config['DATASET_PATH'], 'masks'), "--out", out_dir,
+           "--max-angle", f"{_number('GSPLAT_NORMAL_MAX_ANGLE', '25'):g}",
+           "--unverified-weight", f"{min(1.0, max(0.0, _number('GSPLAT_NORMAL_UNVERIFIED_WEIGHT', '0.5'))):g}"]
+    # The same depth folder depth fusion reads: depth/ (enhanced in place by ENHANCE_DEPTH,
+    # the LiDAR originals in depth_raw/) or uploaded depth_images/.
+    depth_dir = next((os.path.join(config['DATASET_PATH'], _d) for _d in ("depth", "depth_images")
+                      if os.path.isdir(os.path.join(config['DATASET_PATH'], _d))), None)
+    if depth_dir and str(config.get('GSPLAT_NORMAL_USE_DEPTH_MAPS', 'true')).lower() == 'true':
+        cmd.extend(["--depths", depth_dir])
+    checked = f"{depth_dir} depth maps, else {sparse_dir}/points3D" if "--depths" in cmd \
+        else f"{sparse_dir}/points3D"
+    log.info(f"gsplat-depth normal priors (MoGe-2 checked against {checked}): {' '.join(cmd)}")
+    t0 = time.time()
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", cwd=code_dir)
+        for _line in proc.stdout:
+            _line = _line.rstrip()
+            if _line and "%|" not in _line:  # leave out download progress bars
+                log.info(_line)
+        code = proc.wait()
+    except Exception as e:
+        log.warning(f"gsplat-depth normal priors: could not run normal_priors.py ({e}); training without them")
+        return None
+    report = {}
+    try:
+        with open(os.path.join(out_dir, 'report.json')) as f:
+            report = json.load(f)
+    except Exception:
+        pass
+    if code != 0 or report.get('status') != 'ok':
+        log.warning(f"gsplat-depth normal priors {report.get('status', 'failed')} (exit code {code}): "
+                    f"{report.get('reason') or 'no report written'}. Training without them.")
+        return None
+    log.info(f"gsplat-depth normal priors ready in {time.time() - t0:.0f} s: {report.get('reason')}")
+    args = []
+    if lam_given:
+        log.info("gsplat-depth normal priors: normal_lambda set in GSPLAT_EXTRA_ARGS, using that value")
+    else:
+        args.extend(["--normal_lambda", f"{lam:g}"])
+    if start_given:
+        log.info("gsplat-depth normal priors: normal_start_iter set in GSPLAT_EXTRA_ARGS, using that value")
+    else:
+        args.extend(["--normal_start_iter", str(start)])
+    return args
 
 
 # MCMC Gaussian cap estimate (splatfacto-mcmc, gsplat-depth-mcmc, multi-GPU gsplat mcmc).
@@ -2183,8 +2312,13 @@ if __name__ == "__main__":
         # Camera-rig uploads (images/<camera>/<frame>.jpg) use remove_object_rig.py,
         # which runs the same segmentation + remove/erase per camera folder and keeps
         # every file's folder, name and size so the rig layout still matches.
-        if config['REMOVE_OBJECT'] == "true" and config['RUN_RECON'] == "true" and \
-                config['SPHERICAL_CAMERA'] != "true":
+        # COLMAP model uploads (RUN_RECON=false, or pose priors) use it too: their
+        # images must keep the model's names, sub-folders and sizes, and the other
+        # removal scripts only read images directly inside images/. The person masks
+        # are written before bundle adjustment, which then leaves people out of its
+        # features and of the re-fused LiDAR cloud.
+        if config['REMOVE_OBJECT'] == "true" and config['SPHERICAL_CAMERA'] != "true" and \
+                (config['RUN_RECON'] == "true" or colmap_zip_found):
             bg_removal_model = None
             # OBJECT REMOVAL COMPONENT FOR HUMAN
             try:
@@ -2196,9 +2330,10 @@ if __name__ == "__main__":
                 # Fallback to string check if parsing fails
                 if "human" in config['OBJECT_REMOVAL_OBJECTS'].lower():
                     bg_removal_model = "person"
-            if bg_removal_model is not None and RIG_CONFIG:
+            if bg_removal_model is not None and (RIG_CONFIG or colmap_zip_found):
                 _rig_action = "remove" if config['OBJECT_REMOVAL_ACTION'] == "remove" else "erase"
-                log.info(f"Camera rig: object removal ({_rig_action}) runs per camera folder")
+                log.info(f"{'Camera rig' if RIG_CONFIG else 'COLMAP model upload'}: object removal "
+                         f"({_rig_action}) runs per image folder, keeping the image names and sizes")
                 args = [
                     "--images-dir", image_path,
                     "--work-dir", os.path.join(config['DATASET_PATH'], "object_removal_rig"),
@@ -3010,7 +3145,9 @@ if __name__ == "__main__":
             ) if os.path.isdir(depth_dir) else False
             args = [
                 "--data-dir", config['DATASET_PATH'],
-                "--normal-format", "dsine",
+                # Monocular normals from MoGe-2 (MIT). dn-splatter's own DSINE and
+                # Omnidata normals have non-commercial licences and are not used.
+                "--normal-model", "moge-2",
             ]
             if has_sensor_depth:
                 log.info(f"DN-Splatter preprocess: sensor depth found in {depth_dir}, will inject depth_file_path entries")
@@ -3105,6 +3242,17 @@ if __name__ == "__main__":
                 if REFINE_POSES:
                     args.append("--pose_opt")
                 log.info(f"GSplat refine poses: {REFINE_POSES}")
+                # Random background per training step, as splatfacto does by default.
+                # simple_trainer renders onto black, where a dark surface can match the
+                # photo with low opacity and a brighter colour; the splat then has
+                # see-through holes on dark and plain surfaces (carpet, walls, shadows).
+                # A random background penalises every pixel that isn't opaque. Masked
+                # pixels (people, sky) are not in the loss, so the transparent sky stays.
+                # GSPLAT_RANDOM_BACKGROUND=false or "--no-random-bkgd" in GSPLAT_EXTRA_ARGS
+                # trains on black again.
+                if config.get('GSPLAT_RANDOM_BACKGROUND', 'true').lower() == 'true':
+                    args.append("--random-bkgd")
+                    log.info("GSplat random background: on (GSPLAT_RANDOM_BACKGROUND)")
                 # GSPLAT_EXTRA_ARGS: extra simple_trainer options for experiments, e.g.
                 # "--init_opa 0.1 --init_scale 1.0". Appended last, so they override the
                 # pipeline's values; passed as a list (no shell), and simple_trainer
@@ -3205,12 +3353,10 @@ if __name__ == "__main__":
                 # PearsonDepth can produce NaN gradients when depth variance is near zero.
                 depth_loss_type = "EdgeAwareLogL1"
                 depth_lambda = "0.2" # if config['MODEL'] == "ags-mesh" else "0.3"
-                # Always use mono normals from dsine — they provide stronger supervision
+                # Always use mono normals (MoGe-2) — they provide stronger supervision
                 # on planar surfaces than depth-derived normals (which are self-referencing).
                 normal_supervision = "mono"
-                # Stop densification at ~67% of training to allow a polish phase
-                stop_split_at = int(int(config['MAX_STEPS']) * 0.67)
-                log.info(f"DN-Splatter depth loss: {depth_loss_type}, normal-supervision: {normal_supervision}, stop-split-at: {stop_split_at}")
+                log.info(f"DN-Splatter depth loss: {depth_loss_type}, normal-supervision: {normal_supervision}")
                 normal_lambda = "0.1" # if config['MODEL'] == "ags-mesh" else "0.1"
                 args.extend([
                     "--pipeline.model.depth-lambda", depth_lambda,
@@ -3218,14 +3364,17 @@ if __name__ == "__main__":
                     "--pipeline.model.normal-supervision", normal_supervision,
                     "--pipeline.model.normal-lambda", normal_lambda,
                     "--pipeline.model.use-normal-tv-loss", "True",
-                    "--pipeline.model.stop-split-at", str(stop_split_at),
-                    # dn-splatter defaults use_absgrad=True; pass ENABLE_ABSGRAD explicitly so
-                    # the pipeline setting applies here like it does for the other models.
-                    "--pipeline.model.use-absgrad", "True" if ENABLE_ABSGRAD else "False",
                     # REFINE_POSES: jointly optimize a per-image rotation + translation
                     # correction (SO3xR3) to absorb small pose errors such as ARKit drift.
                     "--pipeline.model.camera-optimizer.mode", "SO3xR3" if REFINE_POSES else "off",
                 ])
+                # Densification: until 67% of the run (polish phase after), opacity resets
+                # and learning-rate decay stretched for runs over 30k steps, and absgrad
+                # with the split threshold that goes with it. dn-splatter defaults to
+                # absgrad, so ENABLE_ABSGRAD is passed either way.
+                _dn_sched_args, _dn_sched = dn_splatter_schedule_args(int(config['MAX_STEPS']), ENABLE_ABSGRAD)
+                args.extend(_dn_sched_args)
+                log.info(f"DN-Splatter schedule: {_dn_sched}")
                 # THREED_ISP=bilagrid: per-image bilateral grid color correction during
                 # training. PPISP is gsplat-only, so it falls back to the bilateral grid
                 # here, matching the Splatfacto behavior.
@@ -3246,6 +3395,8 @@ if __name__ == "__main__":
                     "--data", config['DATASET_PATH'],
                     "--load-3D-points", "True",
                     "--load-normals", "True",
+                    # dn-splatter's name for the on-disk convention of normals_from_pretrain/
+                    # (OpenGL camera frame), which the MoGe-2 normals use; not the DSINE model.
                     "--normal-format", "dsine",
                     "--load-depths", "True",
                 ])
@@ -4440,8 +4591,15 @@ if __name__ == "__main__":
                     # nerfstudio OpenGL-space
                     rotation = '90,0,180' if is_lhyu else '270,0,0'
             else:
-                # 3DGRUT: 180° on up axis for PlayCanvas viewer
-                rotation = '0,180,0'
+                # 3DGRUT / Faster-GS train in the raw COLMAP frame (x right, y down, z forward).
+                # rhyu: 180° on the up axis for the viewer.
+                # lhyu SPZs are for Babylon.js, which flips y when it loads an SPZ, so the SPZ
+                # has to stay in the y-down COLMAP frame, which is what the nerfstudio lhyu
+                # branch above produces. The lhyu transform (-180,180,0) turns the splat 180°
+                # about z, so turn it back; without this Babylon showed it rolled 180° about
+                # the view axis (upside down).
+                is_lhyu = config.get('SPZ_COORDS', 'rhyu') == 'lhyu'
+                rotation = '0,0,180' if is_lhyu else '0,180,0'
             if rotation:
                 args = [
                     spz_ply_path,
@@ -5485,7 +5643,7 @@ if __name__ == "__main__":
                                         break
                             if _has_sensor_depth:
                                 break
-                        # Always use mono normals — dsine provides stronger planar supervision
+                        # Always use mono normals — MoGe-2 provides stronger planar supervision
                         _normal_supervision = "mono"
                         log.info(f"DN-Splatter Train runtime depth mode: {'sensor' if _has_sensor_depth else 'mono'}")
                         log.info(f"DN-Splatter Train runtime normal-supervision: {_normal_supervision}")
@@ -5709,6 +5867,30 @@ if __name__ == "__main__":
                             _sparse_0 = _root_s0 if _root_has_model or not os.path.exists(_colmap_s0) \
                                 else _colmap_s0
                             log.info(f"gsplat-depth: preparing COLMAP model {_sparse_0}")
+                            # ENHANCE_DEPTH: gsplat's depth loss uses the depths of the points
+                            # each image sees, not depth maps, so fuse the (PromptDA-enhanced)
+                            # depth maps into points3D first. Non-fatal: the model is unchanged
+                            # when fusion fails or is skipped.
+                            _fuse_depth_dir = next((os.path.join(config['DATASET_PATH'], _d)
+                                                    for _d in ("depth", "depth_images")
+                                                    if os.path.isdir(os.path.join(config['DATASET_PATH'], _d))), None)
+                            if ENHANCE_DEPTH and _fuse_depth_dir and os.path.exists(_sparse_0) and \
+                                    config.get('GSPLAT_FUSE_ENHANCED_DEPTH', 'true').lower() == 'true':
+                                try:
+                                    _pre_dir = os.path.join(current_dir_path, 'pre_processing')
+                                    if _pre_dir not in sys.path:
+                                        sys.path.insert(0, _pre_dir)
+                                    from fuse_depth_points import fuse_depth_into_model
+                                    _fuse = fuse_depth_into_model(
+                                        _sparse_0, _fuse_depth_dir, image_path,
+                                        os.path.join(config['DATASET_PATH'], 'masks'),
+                                        log=lambda _m: log.info(f"gsplat-depth depth fusion: {_m}"))
+                                    if _fuse.get("status") != "fused":
+                                        log.warning(f"gsplat-depth: enhanced depth not fused, model unchanged: "
+                                                    f"{_fuse.get('reason')}")
+                                except Exception as _fuse_err:
+                                    log.warning(f"gsplat-depth: enhanced depth fusion failed, model unchanged: "
+                                                f"{_fuse_err}")
                             if os.path.exists(_sparse_0) and "--strategy.cap-max" in component.args and \
                                     "--no-normalize-world-space" in component.args and \
                                     config.get('GSPLAT_MCMC_SCALE_AWARE', 'true').lower() == 'true':
@@ -5789,6 +5971,55 @@ if __name__ == "__main__":
                                     remove_fully_masked_images_for_gsplat(
                                         image_path, _sparse_0, _masks_dir, log
                                     )
+                                # REMOVE_SKY: masks/ only makes gsplat ignore the sky, so Gaussians
+                                # that end up there stay as floaters. Also push the rendered alpha
+                                # of the sky pixels to 0 (patch_gsplat.py patch 5), like the
+                                # transparent sky of the splatfacto models. Sky only: people and
+                                # uploaded masks hide a real background and stay ignore-only.
+                                # sky_masks/ (255 = sky) is flattened like masks/.
+                                _sky_dir = os.path.join(config['DATASET_PATH'], 'sky_masks')
+                                try:
+                                    _sky_lambda = float(config.get('GSPLAT_SKY_ALPHA_LAMBDA', '0.1'))
+                                except (TypeError, ValueError):
+                                    log.warning(f"GSPLAT_SKY_ALPHA_LAMBDA="
+                                                f"{config.get('GSPLAT_SKY_ALPHA_LAMBDA')!r} is not a number, using 0.1")
+                                    _sky_lambda = 0.1
+                                if REMOVE_SKY and _sky_lambda > 0 and os.path.isdir(_sky_dir):
+                                    for _sub in list(os.listdir(_sky_dir)):
+                                        _sub_path = os.path.join(_sky_dir, _sub)
+                                        if os.path.isdir(_sub_path):
+                                            for _mfile in os.listdir(_sub_path):
+                                                os.rename(os.path.join(_sub_path, _mfile),
+                                                          os.path.join(_sky_dir, f"{_sub}_{_mfile}"))
+                                            shutil.rmtree(_sub_path)
+                                    os.environ['GSPLAT_SKY_MASKS'] = '1'
+                                    if any(_a in component.args for _a in ("--sky_alpha_lambda", "--sky-alpha-lambda")):
+                                        log.info("gsplat-depth transparent sky: sky_alpha_lambda set in "
+                                                 "GSPLAT_EXTRA_ARGS, using that value")
+                                    else:
+                                        component.args.extend(["--sky_alpha_lambda", f"{_sky_lambda:g}"])
+                                        log.info(f"gsplat-depth transparent sky: sky pixels from {_sky_dir} "
+                                                 f"trained as alpha = 0 (sky_alpha_lambda {_sky_lambda:g}; "
+                                                 f"GSPLAT_SKY_ALPHA_LAMBDA=0 only ignores the sky)")
+                                elif REMOVE_SKY and _sky_lambda > 0:
+                                    log.warning("REMOVE_SKY: no sky_masks/ found (sky step failed?); "
+                                                "gsplat-depth only ignores the sky")
+                                # Normal priors (GSPLAT_NORMAL_LAMBDA > 0, patch_gsplat.py patch 6):
+                                # MoGe-2 normals checked per pixel against the images' depth maps,
+                                # else against this model's points3D. After the flattening and point
+                                # cleanup above, so image, mask and map names match images.bin
+                                # (depth maps are found by nested or flattened name). Non-fatal:
+                                # training runs without them on failure.
+                                try:
+                                    _normal_args = gsplat_normal_prior_args(
+                                        config, _sparse_0, image_path, component.args, current_dir_path, log)
+                                except Exception as _normal_err:
+                                    log.warning(f"gsplat-depth normal priors failed, training without them: "
+                                                f"{_normal_err}")
+                                    _normal_args = None
+                                if _normal_args is not None:
+                                    os.environ['GSPLAT_NORMALS'] = '1'
+                                    component.args.extend(_normal_args)
                         # 3DGRUT and gsplat's simple_trainer (gsplat-depth) read the
                         # COLMAP model from sparse/0/, but the colmap-prefix zip layout
                         # puts it at colmap/sparse/0/, and an empty sparse/0/
@@ -6487,10 +6718,13 @@ if __name__ == "__main__":
                             _rt_depth_dir = os.path.join(config['DATASET_PATH'], "depth")
                         except Exception as _e:
                             log.warning(f"Enhance-Depth: LiDAR .bin conversion failed: {_e}")
-                    if config['MODEL'] not in ("dn-splatter", "dn-splatter-big", "ags-mesh"):
+                    if IS_GSPLAT_DEPTH:
+                        log.info("ENHANCE_DEPTH: gsplat-depth trains on point depths, so the enhanced "
+                                 "depth maps are fused into the COLMAP points before training")
+                    elif config['MODEL'] not in ("dn-splatter", "dn-splatter-big", "ags-mesh"):
                         log.warning(f"ENHANCE_DEPTH=true, but MODEL={config['MODEL']} does not train on "
-                                    "depth maps (only dn-splatter/dn-splatter-big/ags-mesh do); "
-                                    "the enhanced depth will not be used")
+                                    "depth (only dn-splatter/dn-splatter-big/ags-mesh and "
+                                    "gsplat-depth/gsplat-depth-mcmc do); the enhanced depth will not be used")
                     if os.path.isdir(_rt_depth_dir):
                         # Patch the --depth-dir arg with the resolved path
                         try:

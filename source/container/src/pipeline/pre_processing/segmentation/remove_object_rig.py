@@ -18,17 +18,19 @@
 # AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 # LIABILITY
 
-"""Object (human) removal for camera-rig uploads: images/<camera>/<frame>.jpg.
+"""Object (human) removal for camera-rig uploads (images/<camera>/<frame>.jpg) and
+COLMAP model uploads (images/ with or without sub-folders, e.g. images/face_iphone/).
 
 remove_background.py, remove_object_using_mask.py and erase_object_using_mask.py
 only read images directly inside one folder. This script runs the human
-segmentation once per camera folder, then removes ("remove": pixels set to black,
+segmentation once per image folder, then removes ("remove": pixels set to black,
 alpha 0 for PNGs) or inpaints ("erase": AttentiveEraser) the detected people.
 
-The rig layout is preserved: every image keeps its folder, file name, extension and
-size, because the rig configurator matches images by camera folder and frame name.
-Images are only replaced after every camera folder was processed, so a failure
-leaves images/ unchanged.
+The layout is preserved: every image keeps its folder, file name, extension, size
+and (JPEG) EXIF, because the rig configurator matches images by camera folder and
+frame name and a COLMAP model refers to its images by relative path. Images are
+only replaced after every folder was processed, so a failure leaves images/
+unchanged.
 
 Work files are written to --work-dir:
   seg/<camera>/<stem>.png          remove_background output (RGBA, alpha = person)
@@ -115,6 +117,21 @@ def black_out(image, mask):
         if out.shape[2] == 4:
             out[person, 3] = 0
     return out
+
+
+def keep_exif(original, processed):
+    """Copy the original JPEG's EXIF into the processed copy, which OpenCV wrote without
+    it. Later steps read it: 3DGRUT's PPISP takes each image's exposure (ExposureTime,
+    FNumber, ISO) from it, and COLMAP takes GPS pose priors. Returns True if copied."""
+    if not processed.lower().endswith(('.jpg', '.jpeg')):
+        return False
+    try:
+        import piexif
+        piexif.transplant(original, processed)
+        return True
+    except Exception as e:  # the original has no EXIF (ValueError), or no piexif
+        log.debug("EXIF not copied to %s: %s", processed, e)
+        return False
 
 
 def run(cmd):
@@ -248,7 +265,7 @@ def main():
                 log.warning("No processed output for %s/%s; keeping the original", rel, name)
 
     # 2) Replace the processed frames in place (same folder, name and size).
-    replaced = 0
+    replaced, exif_kept = 0, 0
     for rel_path, processed in replacements:
         target = os.path.join(images_dir, rel_path)
         orig = cv2.imread(target, cv2.IMREAD_UNCHANGED)
@@ -260,8 +277,10 @@ def main():
         os.makedirs(os.path.dirname(backup), exist_ok=True)
         shutil.copy2(target, backup)
         shutil.copyfile(processed, target)
+        exif_kept += keep_exif(backup, target)
         replaced += 1
-    log.info("Object removal replaced %d of %d images (originals in %s)", replaced, total, orig_root)
+    log.info("Object removal replaced %d of %d images (originals in %s; EXIF kept in %d)",
+             replaced, total, orig_root, exif_kept)
 
 
 if __name__ == '__main__':

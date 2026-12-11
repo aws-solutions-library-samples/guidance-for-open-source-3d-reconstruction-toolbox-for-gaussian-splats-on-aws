@@ -323,7 +323,9 @@ chmod 775 /mnt/workspace
             "maxvCpus": max_vcpus,
             "desiredvCpus": 0,
             "instanceTypes": [instance_type],
-            "ec2Configuration": [{"imageType": "ECS_AL2"}],
+            # AL2 is end-of-life: Batch rejects new ECS_AL2 compute environments.
+            # All instance types here are GPU, so use the AL2023 NVIDIA ECS AMI.
+            "ec2Configuration": [{"imageType": "ECS_AL2023_NVIDIA"}],
             "subnets": [subnet.subnet_id for subnet in self.vpc.public_subnets],
             "securityGroupIds": [self.security_group.security_group_id],
             "instanceRole": self.instance_profile.attr_arn,
@@ -373,7 +375,7 @@ chmod 775 /mnt/workspace
                 "desiredvCpus": 0,
                 "instanceTypes": ["g6e.4xlarge"],
                 "ec2Configuration": [{
-                    "imageType": "ECS_AL2"
+                    "imageType": "ECS_AL2023_NVIDIA"
                 }],
                 "subnets": [subnet.subnet_id for subnet in self.vpc.public_subnets],
                 "securityGroupIds": [self.security_group.security_group_id],

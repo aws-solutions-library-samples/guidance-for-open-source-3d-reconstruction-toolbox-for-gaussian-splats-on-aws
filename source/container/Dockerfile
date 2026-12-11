@@ -29,27 +29,40 @@ ENV PYTHON_VERSION="3.12.0"
 ENV PYTHON_VERSION_="3.12"
 ENV CUDA_VERSION="13.2"
 ENV CUDA_VERSION_="132"
-ENV CUDSS_VERSION="0.8.0"
-ENV CUDSS_PATCH_VERSION="0.8.0.10"
-ENV TORCH_VERSION="2.12.1"
-ENV TORCH_VISION_VERSION="0.27.1"
-ENV CMAKE_VERSION="3.30.3"
-ENV NODE_VERSION="24"
+ENV CUDSS_VERSION="1.0.0"
+ENV TORCH_VERSION="2.14.1"
+ENV TORCH_VISION_VERSION="0.29.1"
+ENV CMAKE_VERSION="3.31.12"
+ENV NODE_VERSION="26"
 ENV EIGEN_VERSION="3.4.0"
-ENV COLMAP_VERSION="4.1.1"
-ENV SPLAT_TRANSFORM_VERSION="3.3.3"
+ENV COLMAP_VERSION="4.2.1"
+ENV SPLAT_TRANSFORM_VERSION="3.13.1"
 ENV MAPANYTHING_VERSION="1.1.3"
 ENV SPZ_VERSION="3.0.0"
-ENV OPENEXR_VERSION="3.4.15"
-ENV OPENIMAGEIO_VERSION="2.5.19.1"
+ENV OPENEXR_VERSION="3.5.5"
+ENV OPENIMAGEIO_VERSION="3.2.3.0"
 
 # Pinned versions
-ENV CERES_HASH="fe351d5ab8cbc574f33456376bf5aa90d3162d5d"
+ENV CERES_HASH="b7511d1b8e4db01139656f5876e8c0e1752e2ca2"
 ENV NERFSTUDIO_HASH="50e0e3c70c775e89333256213363badbf074f29d"
 ENV GSPLAT_HASH="90d7b4b349e379ccf9ee6a8cef76aa40f48bb32e"
 ENV THREEDGRUT_HASH="a37ef721012dea0f29c0fcfff2d525023b4e854a"
 ENV BGREMOVER_HASH="fa480627829759b902f8c233388d7aa67ab38099"
 ENV SAM2_HASH="2b90b9f5ceec907a1c18123530e92e794ad901a4"
+ENV PROMPTDA_HASH="9161547ca7151e14fcc8f490ad3cc02fa9437483"
+ENV MOGE_HASH="74fbce054ebed49800de42d0ad0e83495065719a"
+ENV UTILS3D_MOGE_HASH="62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
+ENV NERFICG_HASH="88cc7c1fa697dc859a63101e6f6aae1ffc8307df"
+ENV FASTERGS_HASH="cd06cb24f5150a6d78d1d5a8bb9687747d2ac9e4"
+ENV FUSED_SSIM_HASH="a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38"
+ENV PPISP_HASH="a247368047651db2e03e6f97a36e4f5bebbe5c5f"
+ARG FRAME_EXTRACTOR_TAG=v0.2.0-rc.3
+ARG FRAME_EXTRACTOR_PKG=frame-extractor-0.2.0-Linux-x86_64
+ARG FRAME_EXTRACTOR_SHA256=431584d5b546ac645c156294ba7b0feaee7b57d32e4a15b21413c5177cb17753
+ARG SHARP_FRAME_EXTRACTOR_VERSION=2.0.0
+ARG ONNXRUNTIME_VERSION=1.32.0
+ARG ONNXRUNTIME_PKG=onnxruntime-linux-x64-gpu_cuda13-1.32.0
+ARG ONNXRUNTIME_SHA256=335f58026f622ef733e5b13ca5d023e84678194efe44f6e79d60327584d69aa6
 
 # Only build for supported GPU architectures
 # G4dn=7.5, P4d=8.0, g5=8.6, g6/g6e=8.9
@@ -203,10 +216,24 @@ WORKDIR ${CODE_PATH}
 # setuptools<70 avoids 'cannot import name packaging from pkg_resources'; keep pkg_resources available
 RUN pip install "typing-extensions>=4.10.0" "setuptools>=59.6.0,<70.0.0" wheel packaging ninja
 
+# Upgrade the base image's PyTorch to TORCH_VERSION before anything is compiled against it.
+# Every CUDA extension below is built with --no-build-isolation, i.e. against the torch
+# installed at that moment. Without this step torch was only upgraded later (by gsplat's
+# examples/requirements.txt), so extensions built earlier or in that same pip call
+# (tiny-cuda-nn, gsplat, fused-ssim, fused-bilagrid, ppisp) were compiled against the base
+# image's torch and failed at import with "undefined symbol" errors.
+RUN pip install "torch==${TORCH_VERSION}" "torchvision==${TORCH_VISION_VERSION}" \
+    && python -c "import torch, torchvision, sys; print('torch', torch.__version__, 'torchvision', torchvision.__version__); sys.exit(0 if torch.__version__.split('+')[0] == '${TORCH_VERSION}' else 1)"
+
 # Install tiny-cuda-nn latest stable (requires torch to be installed first)
-# libcuda.so stub is required for linking but not in the default linker search path
-RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH} \
-    pip install --no-build-isolation git+https://github.com/NVlabs/tiny-cuda-nn.git#subdirectory=bindings/torch
+# libcuda.so stub is required for linking but not in the default linker search path.
+# PyTorch >= 2.13 headers need C++20 for the g++ sources (see the 3DGRUT step below).
+RUN git clone --recursive https://github.com/NVlabs/tiny-cuda-nn.git /tmp/tiny-cuda-nn \
+    && grep -qF 'base_cflags = [f"-std=c++{cpp_standard}"]' /tmp/tiny-cuda-nn/bindings/torch/setup.py \
+    && sed -i 's/base_cflags = \[f"-std=c++{cpp_standard}"\]/base_cflags = ["-std=c++20"]/' /tmp/tiny-cuda-nn/bindings/torch/setup.py \
+    && LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH} \
+       pip install --no-build-isolation /tmp/tiny-cuda-nn/bindings/torch \
+    && rm -rf /tmp/tiny-cuda-nn
 
 # Install Cmake and Eigen
 RUN wget https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.sh \
@@ -226,10 +253,6 @@ RUN wget https://developer.download.nvidia.com/compute/cudss/${CUDSS_VERSION}/lo
     && dpkg -i cudss-local-repo-ubuntu2204-${CUDSS_VERSION}_${CUDSS_VERSION}-1_amd64.deb \
     && cp /var/cudss-local-repo-ubuntu2204-${CUDSS_VERSION}/cudss-*-keyring.gpg /usr/share/keyrings/ \
     && apt-get update \
-    && dpkg --force-overwrite -i \
-        /var/cudss-local-repo-ubuntu2204-${CUDSS_VERSION}/libcudss0-cuda-13_${CUDSS_PATCH_VERSION}-1_amd64.deb \
-        /var/cudss-local-repo-ubuntu2204-${CUDSS_VERSION}/libcudss0-dev-cuda-13_${CUDSS_PATCH_VERSION}-1_amd64.deb \
-        /var/cudss-local-repo-ubuntu2204-${CUDSS_VERSION}/libcudss0-static-cuda-13_${CUDSS_PATCH_VERSION}-1_amd64.deb \
     && apt-mark hold libcudss0-cuda-13 libcudss0-dev-cuda-13 libcudss0-static-cuda-13 \
     && echo "/usr/lib/x86_64-linux-gnu/libcudss/13" > /etc/ld.so.conf.d/cudss.conf \
     && ldconfig \
@@ -290,7 +313,15 @@ RUN git clone https://github.com/nerfstudio-project/gsplat.git --recursive \
     && sed -i '/os.environ\["MASTER_PORT"\] = str(_find_free_port())/s/^/# /' gsplat/distributed.py \
     && sed -i 's/point_indices = self\.parser\.point_indices\[image_name\]/point_indices = self.parser.point_indices.get(image_name, np.array([], dtype=np.int32))/' examples/datasets/colmap.py \
     && python setup.py build_ext --inplace \
-    && python setup.py develop \
+    # Editable install in setuptools "compat" mode: a .pth file adds the repo to sys.path,
+    # like the old "setup.py develop". The newer default (an import hook, used by
+    # "setup.py develop" too since torch pulls in setuptools >= 77) loses to the repo
+    # folder /opt/ml/code/gsplat on PYTHONPATH, which Python then imports as an empty
+    # namespace package ("cannot import name ... from 'gsplat' (unknown location)").
+    && pip install --no-build-isolation -e . --config-settings editable_mode=compat \
+    # Fail the build if gsplat doesn't resolve to the real package (no CUDA is loaded)
+    && cd / && PYTHONPATH=/opt/gsplat_pycolmap:${PYTHONPATH} python -c "import importlib.util as u, sys; o=getattr(u.find_spec('gsplat'), 'origin', None); print('gsplat resolves to:', o); sys.exit(0 if o == '${CODE_PATH}/gsplat/gsplat/__init__.py' else 1)" \
+    && cd ${CODE_PATH}/gsplat \
     && sed -i 's/^torch==.*$/torch==${TORCH_VERSION}/' examples/requirements.txt \
     && sed -i 's/^torchvision==.*$/torchvision==${TORCH_VISION_VERSION}/' examples/requirements.txt \
     && sed -i 's/^numpy>=.*$/numpy>=1.26.4,<2.0/' examples/requirements.txt \
@@ -307,16 +338,21 @@ ENV DN_SPLATTER_HASH="main"
 RUN git clone https://github.com/maturk/dn-splatter.git ${CODE_PATH}/dn-splatter \
     && cd ${CODE_PATH}/dn-splatter \
     && pip install -e . --no-deps \
-    && pip install --no-cache-dir geffnet scikit-learn PyMCubes pymeshlab open3d \
+    && pip install --no-cache-dir scikit-learn PyMCubes pymeshlab open3d \
     && cd ${CODE_PATH}
 
 # Apply compatibility patches to dn-splatter for gsplat 1.5.x
 # dn_model_patched.py replaces the cloned dn_model.py with a known-working version
 # Cache-bust: bd4b5d4a0175861ed881c84384bb9e30
+# patch_dn_splatter.py also deletes dn-splatter's DSINE code and switches off its DSINE and
+# Omnidata normal estimators (non-commercial licences); the normals come from MoGe-2.
+# geffnet, which only DSINE used, is no longer installed. Fail if DSINE comes back.
 COPY src/pipeline/training/dn_model_patched.py ${CODE_PATH}/dn-splatter/dn_splatter/dn_model.py
 COPY src/pipeline/training/patch_dn_splatter.py ${CODE_PATH}/
 RUN python3 ${CODE_PATH}/patch_dn_splatter.py ${CODE_PATH}/dn-splatter \
-    && rm ${CODE_PATH}/patch_dn_splatter.py
+    && rm ${CODE_PATH}/patch_dn_splatter.py \
+    && test ! -e ${CODE_PATH}/dn-splatter/dn_splatter/scripts/dsine \
+    && ! grep -rq --include="*.py" "dn_splatter.scripts.dsine" ${CODE_PATH}/dn-splatter/dn_splatter
 # Fix normal map loading order: natsorted causes normals to load in a different order
 # than images when filenames are numeric (e.g. 1.png, 2.png ... 10.png, 100.png).
 # Replacing with sorted() ensures consistent alphabetical/numeric ordering.
@@ -328,7 +364,12 @@ RUN sed -i 's/return natsorted(glob.glob(f"{self.normal_save_dir}\/\*.png"))/ret
 RUN mkdir -p /opt/splatfacto_w_env \
     && git clone https://github.com/KevinXu02/splatfacto-w ${CODE_PATH}/splatfacto-w \
     && pip install --target=/opt/splatfacto_w_env --no-deps gsplat==1.4.0 \
-    && pip install --target=/opt/splatfacto_w_env --upgrade --no-deps git+https://github.com/KevinXu02/splatfacto-w
+    && pip install --target=/opt/splatfacto_w_env --upgrade --no-deps git+https://github.com/KevinXu02/splatfacto-w \
+    # splatfactow/nerfw_dataparser.py imports pandas, which --no-deps skips and nothing
+    # else in the image installs any more. Install it in the shared env (where numpy
+    # lives); pandas 2.2 works with both NumPy 1.26 and 2.x, so numpy is left alone.
+    && pip install --no-cache-dir 'pandas>=2.2.2,<3' \
+    && python -c "import pandas; print('pandas', pandas.__version__)"
 
 # Copy and make wrapper scripts executable
 COPY src/pipeline/training/run_splatfacto_w_wrapper.py /opt/ml/code/training/run_splatfacto_w_wrapper.py
@@ -359,6 +400,10 @@ RUN wget https://github.com/AcademySoftwareFoundation/openexr/archive/refs/tags/
        -DBUILD_TESTING=OFF -DOPENEXR_BUILD_TOOLS=OFF \
     && ninja -C ${CODE_PATH}/openexr-${OPENEXR_VERSION}/build -j${NINJA_JOBS} install \
     && rm -rf ${CODE_PATH}/openexr-${OPENEXR_VERSION} && ldconfig
+# OpenImageIO 3.x requires OpenColorIO >= 2.3, newer than Ubuntu's package, so let the
+# OIIO build download and build OpenColorIO itself (OpenImageIO_BUILD_MISSING_DEPS),
+# plus OpenColorIO's own dependencies yaml-cpp, pystring and minizip-ng, which the image lacks.
+# Only packages that are not found are built.
 RUN wget https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/refs/tags/v${OPENIMAGEIO_VERSION}.tar.gz \
     && tar -xzf v${OPENIMAGEIO_VERSION}.tar.gz && rm v${OPENIMAGEIO_VERSION}.tar.gz \
     && cmake -S ${CODE_PATH}/OpenImageIO-${OPENIMAGEIO_VERSION} -B ${CODE_PATH}/OpenImageIO-${OPENIMAGEIO_VERSION}/build -GNinja \
@@ -366,6 +411,7 @@ RUN wget https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/refs/t
        -DCMAKE_PREFIX_PATH=/usr/local \
        -DOIIO_BUILD_TESTS=OFF -DOIIO_BUILD_TOOLS=OFF -DUSE_PYTHON=OFF -DINSTALL_DOCS=OFF \
        -DUSE_WEBP=ON \
+       -DOpenImageIO_BUILD_MISSING_DEPS=OpenColorIO,yaml-cpp,pystring,minizip-ng \
     && ninja -C ${CODE_PATH}/OpenImageIO-${OPENIMAGEIO_VERSION}/build -j${NINJA_JOBS} install \
     && rm -rf ${CODE_PATH}/OpenImageIO-${OPENIMAGEIO_VERSION} && ldconfig \
     && find /usr/local/lib/cmake -name 'OpenImageIOConfig.cmake' \
@@ -381,9 +427,6 @@ RUN wget https://github.com/AcademySoftwareFoundation/OpenImageIO/archive/refs/t
 # since 2026-11-17 (repo removed). Use COLMAP's own mirror of the 1.32.0 C API package
 # (CUDA 13 build, checksum from the release's SHA256SUMS) and hand it to FetchContent
 # through FETCHCONTENT_SOURCE_DIR_ONNXRUNTIME, so CMake skips the broken download.
-ARG ONNXRUNTIME_VERSION=1.32.0
-ARG ONNXRUNTIME_PKG=onnxruntime-linux-x64-gpu_cuda13-1.32.0
-ARG ONNXRUNTIME_SHA256=335f58026f622ef733e5b13ca5d023e84678194efe44f6e79d60327584d69aa6
 RUN wget -q https://github.com/colmap/colmap/releases/download/deps-onnxruntime-v${ONNXRUNTIME_VERSION}/${ONNXRUNTIME_PKG}.tgz \
     && echo "${ONNXRUNTIME_SHA256}  ${ONNXRUNTIME_PKG}.tgz" | sha256sum -c - \
     && mkdir -p /opt/onnxruntime \
@@ -460,7 +503,6 @@ RUN pip install --no-cache-dir \
 # 3DGRUT) can't use. Its code only uses basic numpy/cv2 calls that work on 1.26.
 # Its other deps (av, psutil, rich, rich-argparse) don't pin numpy and are installed
 # alone. The import check runs Tenengrad scoring on numpy 1.26 at build time.
-ARG SHARP_FRAME_EXTRACTOR_VERSION=2.0.0
 RUN pip install --no-cache-dir --no-deps sharp-frame-extractor==${SHARP_FRAME_EXTRACTOR_VERSION} \
     && pip install --no-cache-dir --no-deps 'av>=14.0.1' 'psutil>=7.2.1' 'rich>=14.2.0' 'rich-argparse>=1.7.2' \
     && sharp-frame-extractor --help > /dev/null
@@ -469,9 +511,6 @@ RUN pip install --no-cache-dir --no-deps sharp-frame-extractor==${SHARP_FRAME_EX
 
 # Install adaptive-frame-extractor CLI (MIT, prebuilt for Ubuntu 24.04; bundles its own OpenCV/FFmpeg libs via rpath)
 # Used by ADAPTIVE_FRAME_EXTRACTION (pre_processing/video/adaptive_video_to_images.py). GUI parts are removed.
-ARG FRAME_EXTRACTOR_TAG=v0.2.0-rc.3
-ARG FRAME_EXTRACTOR_PKG=frame-extractor-0.2.0-Linux-x86_64
-ARG FRAME_EXTRACTOR_SHA256=431584d5b546ac645c156294ba7b0feaee7b57d32e4a15b21413c5177cb17753
 RUN wget -q https://github.com/morishuz/adaptive-frame-extractor/releases/download/${FRAME_EXTRACTOR_TAG}/${FRAME_EXTRACTOR_PKG}.tar.gz \
     && echo "${FRAME_EXTRACTOR_SHA256}  ${FRAME_EXTRACTOR_PKG}.tar.gz" | sha256sum -c - \
     && mkdir -p /opt/frame-extractor \
@@ -485,13 +524,26 @@ RUN wget -q https://github.com/morishuz/adaptive-frame-extractor/releases/downlo
     && test -f /opt/frame-extractor/configs/medium.yaml
 
 # Install PromptDA for depth enhancement (ENHANCE_DEPTH feature)
-ENV PROMPTDA_HASH="9161547ca7151e14fcc8f490ad3cc02fa9437483"
 RUN git clone https://github.com/DepthAnything/PromptDA.git ${CODE_PATH}/PromptDA \
     && cd ${CODE_PATH}/PromptDA \
     && git reset --hard ${PROMPTDA_HASH} \
     && pip install --no-deps -e . \
     && echo "${CODE_PATH}/PromptDA" > /usr/local/lib/python3.12/dist-packages/promptda.pth
 ENV PYTHONPATH=/usr/local/lib/python3.12/dist-packages:${CODE_PATH}/PromptDA:${CODE_PATH}
+
+# Install MoGe-2 (Microsoft; code and weights MIT, the DINOv2 code it includes Apache-2.0)
+# for monocular normals: dn-splatter/ags-mesh normal supervision and the gsplat-depth normal
+# priors (pre_processing/mono_normals.py). It replaces dn-splatter's DSINE and Omnidata,
+# whose licences are non-commercial. --no-deps: MoGe 3.x declares numpy>=2, gradio>=6 and
+# flex-gemm for MoGe-3; the MoGe-2 model (moge.model.v2) only needs torch, numpy (1.26 or
+# 2.x), scipy, OpenCV, huggingface_hub and utils3d_moge (MIT, pure Python). NumPy is 2.x at
+# this point of the build and is pinned back to 1.x further down, where MoGe-2 is checked
+# again. The weights (Ruicheng/moge-2-vitl-normal, about 1.3 GB, revision pinned in
+# mono_normals.py) are downloaded from Hugging Face at run time.
+RUN pip install --no-cache-dir --no-deps \
+        "git+https://github.com/microsoft/MoGe.git@${MOGE_HASH}" \
+        "git+https://github.com/EasternJournalist/utils3d-moge.git@${UTILS3D_MOGE_HASH}" \
+    && python -c "import numpy, utils3d_moge; from moge.model.v2 import MoGeModel; print('MoGe-2 import OK, numpy', numpy.__version__)"
 
 # Install Background Removal and SAM2 in single layer
 RUN git clone https://github.com/nadermx/backgroundremover.git \
@@ -550,6 +602,24 @@ RUN git clone --recursive https://github.com/nv-tlabs/3dgrut.git \
     && sed -i '/fused-ssim/d' requirements_extra.txt \
     && sed -i 's/^xformers/#xformers/' requirements_extra.txt \
     && python -m pip install --no-build-isolation --no-deps -r requirements_extra.txt \
+    # PyTorch >= 2.13 headers require C++20, but tiny-cuda-nn's torch bindings build
+    # everything as C++17. Only the g++ sources (bindings.cpp, which includes PyTorch, and
+    # fmt) move to C++20. The .cu sources don't include PyTorch and stay C++17 for nvcc:
+    # under C++20, nvcc rejects fmt's consteval format strings and std::chrono.
+    # grep fails the build if the line changes, so the patch can't be skipped silently.
+    && grep -qF 'base_cflags = [f"-std=c++{cpp_standard}"]' thirdparty/tiny-cuda-nn/bindings/torch/setup.py \
+    && sed -i 's/base_cflags = \[f"-std=c++{cpp_standard}"\]/base_cflags = ["-std=c++20"]/' thirdparty/tiny-cuda-nn/bindings/torch/setup.py \
+    # 3DGRT/3DGUT compile their tracers at job start (threedgrut/utils/jit.py) with nvcc
+    # -std=c++17. Their .cu files include torch/extension.h, which needs C++20 since
+    # PyTorch 2.13 ("C++20 or later compatible compiler is required"), so build them as C++20.
+    && grep -qF '"-std=c++17",' threedgrut/utils/jit.py \
+    && sed -i 's/"-std=c++17",/"-std=c++20",/' threedgrut/utils/jit.py \
+    # The SelectiveAdam optimizer (lib_optimizers_cc, optimizer.type=selective_adam) is also
+    # compiled at job start, but by its own threedgrut/optimizers/setup_optimizers.py (not
+    # jit.py), with cpp_standard = 17 for both g++ and nvcc. Its .cu file includes only
+    # ATen/c10 and cooperative_groups (no fmt), so it builds as C++20 like the tracers.
+    && grep -qF 'cpp_standard = 17' threedgrut/optimizers/setup_optimizers.py \
+    && sed -i 's/cpp_standard = 17/cpp_standard = 20/' threedgrut/optimizers/setup_optimizers.py \
     && LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH} python -m pip install --no-build-isolation -r requirements_tinycudann.txt \
     && python -m pip install --no-build-isolation --no-deps -e . \
     && cd ${CODE_PATH} \
@@ -618,33 +688,45 @@ RUN python3 ${CODE_PATH}/patch_3dgrut_render.py ${CODE_PATH}/3dgrut/threedgrut/r
     && rm ${CODE_PATH}/patch_3dgrut_render.py
 
 # Install NeRFICG (MIT) + Faster-GS (Apache-2.0) for the "faster-gs" model
-# License guard: NeRFICG's knn_utils defaults to the non-commercial simple-knn (Inria
-# Gaussian-Splatting License); it is switched off before anything is installed, and the
-# build fails if simple-knn or diff-gaussian-rasterization end up in the image.
+# License guard: the non-commercial simple-knn and diff-gaussian-rasterization (Inria
+# Gaussian-Splatting License) must not be used. NeRFICG's knn_utils used to default to
+# simple-knn; since 88cc7c1 it uses NeRFICG's own KNN3D. The build fails if knn_utils
+# references SimpleKNN again or if either Inria package ends up in the image.
+# RoMa v2 (DINOv3-licensed weights, used only for Faster-GS dense initialization) is
+# switched off the same way, and the build fails if romav2 gets installed.
 # The NeRFICG GUI submodule (ICGui) is intentionally not cloned (headless container).
 # fused-ssim (MIT) and ppisp (Apache-2.0) are only installed if not already present
 # (gsplat may have installed them) to avoid replacing versions other models rely on.
-ENV NERFICG_HASH="e458ac6e41810ad6d9405687c1e698fadd28dac5"
-ENV FASTERGS_HASH="c60ea269b7cf3ebda527d640b6fdd31462f91b41"
-ENV FUSED_SSIM_HASH="a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38"
-ENV PPISP_HASH="a247368047651db2e03e6f97a36e4f5bebbe5c5f"
 COPY ./src/pipeline/training/patch_faster_gs_masks.py /tmp/patch_faster_gs_masks.py
 RUN pip install --no-cache-dir munch lpips tabulate \
     && git clone https://github.com/nerficg-project/nerficg.git ${CODE_PATH}/nerficg \
     && cd ${CODE_PATH}/nerficg \
     && git reset --hard ${NERFICG_HASH} \
-    && sed -i 's/^_ALLOW_PROPRIETARY_LICENSED_CODE = True/_ALLOW_PROPRIETARY_LICENSED_CODE = False/' src/Optim/knn_utils.py \
-    && grep -q '^_ALLOW_PROPRIETARY_LICENSED_CODE = False' src/Optim/knn_utils.py \
+    # Since 88cc7c1, knn_utils uses NeRFICG's own CudaUtils.KNN3D (the old switch for the
+    # non-commercial SimpleKNN is gone). Fail if SimpleKNN comes back in a future pin.
+    && ! grep -rq 'SimpleKNN' src/Optim \
+    # point_cloud_utils imports RoMa v2 (dense initialization) at module load. RoMa v2's
+    # weights contain DINOv3 weights (DINOv3 License), so switch it off: the import is then
+    # skipped, and only USE_DENSE_INITIALIZATION (off by default in Faster-GS) would fail.
+    && sed -i 's/^_ALLOW_DINOV3_LICENSED_CODE = True/_ALLOW_DINOV3_LICENSED_CODE = False/' src/Optim/point_cloud_utils.py \
+    && grep -q '^_ALLOW_DINOV3_LICENSED_CODE = False' src/Optim/point_cloud_utils.py \
     && git clone https://github.com/nerficg-project/faster-gaussian-splatting.git src/Methods/FasterGS \
     && git -C src/Methods/FasterGS reset --hard ${FASTERGS_HASH} \
     && python /tmp/patch_faster_gs_masks.py src/Methods/FasterGS/Trainer.py \
     && pip install --no-cache-dir --no-build-isolation --no-deps src/CudaUtils/MortonEncoding \
+    # NeRFICG CUDA extensions: knn_utils (Gaussian initial scales) imports KNN3D, and
+    # Faster-GS Model.py imports MortonEncoding and MultinomialSampling
+    && pip install --no-cache-dir --no-build-isolation --no-deps src/CudaUtils/KNN3D \
+    && pip install --no-cache-dir --no-build-isolation --no-deps src/CudaUtils/MultinomialSampling \
+    # Fail the build (not the first job) if any of them is missing: checks each compiled
+    # _C library is installed, without loading CUDA on the build host
+    && python -c "import glob, importlib.util as u, os, sys; m=[n for n in ('MortonEncoding','MultinomialSampling','KNN3D') if not ((s:=u.find_spec(n)) and any(glob.glob(os.path.join(p,'_C*.so')) for p in s.submodule_search_locations))]; print('Missing NeRFICG CUDA extensions:', m) if m else None; sys.exit(1 if m else 0)" \
     && pip install --no-cache-dir --no-build-isolation --no-deps src/Methods/FasterGS/FasterGSCudaBackend \
     && (python -c "from fused_ssim import fused_ssim" 2>/dev/null \
         || pip install --no-cache-dir --no-build-isolation --no-deps "git+https://github.com/rahul-goel/fused-ssim@${FUSED_SSIM_HASH}") \
     && (python -c "from ppisp import PPISP, PPISPConfig; from ppisp.report import export_ppisp_report" 2>/dev/null \
         || pip install --no-cache-dir --no-build-isolation --no-deps "git+https://github.com/nv-tlabs/ppisp@${PPISP_HASH}") \
-    && python -c "import importlib.util, sys; bad=[m for m in ('simple_knn','diff_gaussian_rasterization') if importlib.util.find_spec(m)]; print('Non-commercial packages present:', bad) if bad else None; sys.exit(1 if bad else 0)" \
+    && python -c "import importlib.util, sys; bad=[m for m in ('simple_knn','diff_gaussian_rasterization','romav2') if importlib.util.find_spec(m)]; print('Non-commercial packages present:', bad) if bad else None; sys.exit(1 if bad else 0)" \
     && rm -rf ${CODE_PATH}/nerficg/.git ${CODE_PATH}/nerficg/src/Methods/FasterGS/.git ${CODE_PATH}/nerficg/src/Methods/FasterGS/resources \
     && cd ${CODE_PATH}
 
@@ -693,6 +775,12 @@ from sharp_frame_extractor.analyzer.frame_analyzer_base import FrameAnalyzerTask
 from sharp_frame_extractor.analyzer.tenegrad_frame_analyzer import TenengradFrameAnalyzer; \
 s = TenengradFrameAnalyzer().process(FrameAnalyzerTask(0, None), np.random.randint(0, 255, (2, 64, 64, 3), np.uint8)).scores; \
 print('sharp-frame-extractor OK on numpy', np.__version__, 'scores', s)"
+
+# MoGe-2 (monocular normals, installed while NumPy was 2.x) must import on the final
+# NumPy 1.x stack too.
+RUN python -c "import numpy as np; assert np.__version__.startswith('1.'), np.__version__; \
+import utils3d_moge; from moge.model.v2 import MoGeModel; \
+print('MoGe-2 import OK on numpy', np.__version__)"
 
 # Aggressively remove xformers completely after ALL installations
 RUN pip uninstall -y xformers || true && \
@@ -765,6 +853,9 @@ COPY ./src/pipeline/pre_processing/autoscale_dataset.py \
      ./src/pipeline/pre_processing/normalize_dataset.py \
      ./src/pipeline/pre_processing/calibrate_rig.py \
      ./src/pipeline/pre_processing/bundle_adjust_model.py \
+     ./src/pipeline/pre_processing/fuse_depth_points.py \
+     ./src/pipeline/pre_processing/normal_priors.py \
+     ./src/pipeline/pre_processing/mono_normals.py \
      ./src/pipeline/pre_processing/blur_filter.py \
      ./src/pipeline/pre_processing/gps_priors.py \
      ./src/pipeline/pre_processing/mask_io.py \
@@ -841,4 +932,4 @@ RUN echo "=== VERSION VERIFICATION ===" \
     && echo "  NerfStudio: $(python -c 'import nerfstudio; print(getattr(nerfstudio, "__version__", "installed"))' 2>/dev/null || echo 'Not found')" \
     && echo "  GSplat: $(python -c 'import gsplat; print(gsplat.__version__)' 2>/dev/null || echo 'Not found')" \
     && echo "  FasterGS backend: $(python -c 'import FasterGSCudaBackend; print("installed")' 2>/dev/null || echo 'Not found')" \
-    && echo "=== END VERSION VERIFICATION === "
+    && echo "=== END VERSION VERIFICATION ==="

@@ -19,14 +19,17 @@
 # AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 # LIABILITY
 
-"""Patches dn-splatter source files for compatibility with gsplat 1.5.3 and nerfstudio.
+"""Patches dn-splatter source files for compatibility with gsplat 1.5.3 and nerfstudio,
+and removes its non-commercial normal estimators (DSINE code, Omnidata path): the
+pipeline's monocular normals come from MoGe-2 (pre_processing/mono_normals.py).
 
 NOTE: dn_model.py is replaced entirely at build time via COPY dn_model_patched.py
 so no patches for it are needed here.
 """
 
-import sys
 import os
+import shutil
+import sys
 
 
 def patch_dn_pipeline(filepath):
@@ -69,21 +72,60 @@ def patch_normal_nerfstudio(filepath):
     print(f"Patched: {filepath}")
 
 
+_REPLACED_BY_MOGE = ("The pipeline writes dn-splatter's normals_from_pretrain/ with MoGe-2 (MIT) "
+                     "instead: pre_processing/mono_normals.py.")
+DSINE_REMOVED = ("DSINE is not included in this image: its licence (Imperial College London) allows "
+                 "non-commercial research use only. " + _REPLACED_BY_MOGE)
+OMNIDATA_REMOVED = ("Omnidata is not included in this image: its pretrained weights are under a "
+                    "non-commercial licence. " + _REPLACED_BY_MOGE)
+
+
 def patch_normals_from_pretrain(filepath):
-    """Make omnidata_tools import lazy so dsine path works without omnidata installed."""
+    """Switch off dn-splatter's own normal estimators. DSINE's licence (Imperial College
+    London) allows non-commercial research use only, and Omnidata's pretrained weights
+    are under a non-commercial licence too. Both imports go (remove_dsine deletes the
+    DSINE code) and both estimators raise; the module stays importable, because
+    dn-splatter's other dataparsers import NormalsFromPretrained from it."""
     with open(filepath, 'r') as f:
         content = f.read()
-    content = content.replace(
-        'from omnidata_tools.torch.modules.midas.dpt_depth import DPTDepthModel\n',
-        ''
-    )
-    content = content.replace(
-        'omnidata_pretrained_weights_path = (\n        omnidata_pretrained_weights_path / "omnidata_dpt_normal_v2.ckpt"\n    )\n    model = DPTDepthModel(',
-        'omnidata_pretrained_weights_path = (\n        omnidata_pretrained_weights_path / "omnidata_dpt_normal_v2.ckpt"\n    )\n    from omnidata_tools.torch.modules.midas.dpt_depth import DPTDepthModel\n    model = DPTDepthModel('
-    )
+    if DSINE_REMOVED in content and OMNIDATA_REMOVED in content:
+        print(f"Already patched: {filepath}")
+        return
+    dsine_import = 'from dn_splatter.scripts.dsine.dsine_predictor import DSinePredictor\n'
+    omnidata_import = 'from omnidata_tools.torch.modules.midas.dpt_depth import DPTDepthModel\n'
+    dsine_model = '    model = DSinePredictor(device=device)\n'
+    omnidata_model = ('omnidata_pretrained_weights_path = (\n        omnidata_pretrained_weights_path / '
+                      '"omnidata_dpt_normal_v2.ckpt"\n    )\n    model = DPTDepthModel(')
+    for needle in (dsine_import, omnidata_import, dsine_model, omnidata_model):
+        if needle not in content:
+            raise RuntimeError(f"{filepath}: {needle.strip().splitlines()[0]!r} not found; update "
+                               "patch_normals_from_pretrain for the new dn-splatter layout")
+    content = content.replace(dsine_import, '').replace(omnidata_import, '')
+    content = content.replace(dsine_model, f'    raise RuntimeError({DSINE_REMOVED!r})\n')
+    content = content.replace(omnidata_model, omnidata_model.replace(
+        '    model = DPTDepthModel(', f'    raise RuntimeError({OMNIDATA_REMOVED!r})\n    model = DPTDepthModel('))
     with open(filepath, 'w') as f:
         f.write(content)
-    print(f"Patched: {filepath}")
+    print(f"Patched: {filepath} (DSINE and Omnidata switched off)")
+
+
+def remove_dsine(root):
+    """Delete dn-splatter's copy of the DSINE code (non-commercial licence) and fail if
+    anything in dn_splatter still imports it."""
+    dsine_dir = os.path.join(root, 'dn_splatter', 'scripts', 'dsine')
+    if os.path.isdir(dsine_dir):
+        shutil.rmtree(dsine_dir)
+    left = []
+    for dirpath, _, files in os.walk(os.path.join(root, 'dn_splatter')):
+        for name in files:
+            if name.endswith('.py'):
+                path = os.path.join(dirpath, name)
+                with open(path, encoding='utf-8', errors='replace') as f:
+                    if 'dn_splatter.scripts.dsine' in f.read():
+                        left.append(path)
+    if left:
+        raise RuntimeError(f"still importing dn_splatter.scripts.dsine: {left}")
+    print(f"Removed: {dsine_dir}")
 
 
 BILATERAL_GRID_OPTIMIZER_PATCH = '''
@@ -167,6 +209,7 @@ def main():
     patch_dn_pipeline(os.path.join(root, 'dn_splatter', 'dn_pipeline.py'))
     patch_normal_nerfstudio(os.path.join(root, 'dn_splatter', 'data', 'normal_nerfstudio.py'))
     patch_normals_from_pretrain(os.path.join(root, 'dn_splatter', 'scripts', 'normals_from_pretrain.py'))
+    remove_dsine(root)
 
     print("All dn-splatter patches applied successfully.")
 

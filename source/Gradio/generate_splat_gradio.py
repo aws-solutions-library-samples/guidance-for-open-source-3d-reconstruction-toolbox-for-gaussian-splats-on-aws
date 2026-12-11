@@ -1031,7 +1031,7 @@ def create_advanced_settings_tab():
                     label="Enhance Depth (PromptDA)",
                     choices=["true", "false"],
                     value="false",
-                    info="Use PromptDA to densify sparse LiDAR depth images before training. Requires a depth/ or depth_images/ folder in the dataset."
+                    info="Use PromptDA to densify sparse LiDAR depth images before training. Requires a depth/ or depth_images/ folder (or ARKit depths/*.bin) in the dataset. Applies to dn-splatter/ags-mesh (depth maps) and gsplat-depth/gsplat-depth-mcmc (fused into the COLMAP points)."
                 )
                 refine_poses = gr.Radio(
                     label="Refine Camera Poses",
@@ -1689,6 +1689,26 @@ def handle_view(selected_row):
     return result[0], result[1]
 
 
+def _percentile_box(xs, ys, zs, lo_pct=1.0, hi_pct=99.0):
+    """Center and half-extents of the per-axis lo_pct..hi_pct percentile box of splat centres.
+
+    A splat can hold a few Gaussians far outside the scene (e.g. 3DGRUT MCMC leftovers
+    hundreds of metres away). With min/max bounds the viewer camera then opens so far
+    away that the splat is a dot. Returns None if there are no finite points.
+    """
+    import math
+    center, half = [], []
+    for vals in (xs, ys, zs):
+        v = sorted(a for a in vals if math.isfinite(a))
+        if not v:
+            return None
+        lo = v[int((len(v) - 1) * lo_pct / 100.0)]
+        hi = v[int(math.ceil((len(v) - 1) * hi_pct / 100.0))]
+        center.append((lo + hi) / 2)
+        half.append((hi - lo) / 2)
+    return center, half
+
+
 def handle_view_multi(selected_row):
     """Handle view button click for 3D models, SOG files, and videos"""
     try:
@@ -1758,6 +1778,7 @@ def handle_view_multi(selected_row):
                             binary_little = None
                         elif line == 'end_header':
                             break
+                    header_len = buf.tell()
                     if binary_little is not None and num_verts > 0:
                         type_sizes = {'float':4,'double':8,'int':4,'uint':4,'short':2,'ushort':2,'char':1,'uchar':1,'int8':1,'uint8':1,'int16':2,'uint16':2,'int32':4,'uint32':4,'float32':4,'float64':8}
                         off, row_size, xyz_off = 0, 0, {}
@@ -1767,22 +1788,24 @@ def handle_view_multi(selected_row):
                             off += sz
                         row_size = off
                         if len(xyz_off) == 3:
-                            data_bytes = buf.read()
-                            step = max(1, num_verts // 5000)
+                            # Read the sample straight from content: no copy of a ~1 GB vertex block.
+                            step = max(1, num_verts // 50000)
                             xs, ys, zs = [], [], []
                             fmt = '<' if binary_little else '>'
                             for i in range(0, num_verts, step):
-                                base = i * row_size
-                                if base + row_size > len(data_bytes): break
-                                xs.append(struct.unpack_from(fmt + xyz_off['x'][1], data_bytes, base + xyz_off['x'][0])[0])
-                                ys.append(struct.unpack_from(fmt + xyz_off['y'][1], data_bytes, base + xyz_off['y'][0])[0])
-                                zs.append(struct.unpack_from(fmt + xyz_off['z'][1], data_bytes, base + xyz_off['z'][0])[0])
-                            if xs:
-                                cx, cy, cz = (min(xs)+max(xs))/2, (min(ys)+max(ys))/2, (min(zs)+max(zs))/2
-                                scale = math.sqrt(((max(xs)-min(xs))/2)**2 + ((max(ys)-min(ys))/2)**2 + ((max(zs)-min(zs))/2)**2)
-                                scale = max(scale, 0.1)
+                                base = header_len + i * row_size
+                                if base + row_size > len(content): break
+                                xs.append(struct.unpack_from(fmt + xyz_off['x'][1], content, base + xyz_off['x'][0])[0])
+                                ys.append(struct.unpack_from(fmt + xyz_off['y'][1], content, base + xyz_off['y'][0])[0])
+                                zs.append(struct.unpack_from(fmt + xyz_off['z'][1], content, base + xyz_off['z'][0])[0])
+                            box = _percentile_box(xs, ys, zs)
+                            if box:
+                                (cx, cy, cz), half = box
+                                scale = max(math.sqrt(sum(h * h for h in half)), 0.1)
+                                # The viewer turns .ply 180° about x (entity Euler 180,0,0), so the
+                                # splat centre (cx, cy, cz) is drawn at (cx, -cy, -cz).
                                 camera_params = {
-                                    'cx': cx, 'cy': cy, 'cz': cz,
+                                    'cx': cx, 'cy': -cy, 'cz': -cz,
                                     'distance': scale * 2.5,
                                     'nearClip': max(0.0001, scale * 0.0001),
                                     'farClip': max(1000, scale * 200)
@@ -1820,29 +1843,34 @@ def handle_view_multi(selected_row):
             camera_params = {}
             try:
                 content = raw_content if raw_content else base64.b64decode(file_data)
-                data = gzip.decompress(content)
-                num_points = struct.unpack_from('<I', data, 8)[0]
-                frac_bits = data[13]
-                scale = 1.0 / (1 << frac_bits)
-                def _r24(d, o):
-                    v = d[o] | (d[o+1] << 8) | (d[o+2] << 16)
-                    return v - 0x1000000 if v >= 0x800000 else v
-                step = max(1, num_points // 2000)
-                xs, ys, zs = [], [], []
-                for i in range(0, num_points, step):
-                    b = 20 + i * 9
-                    if b + 9 > len(data): break
-                    xs.append(_r24(data, b) * scale)
-                    ys.append(_r24(data, b+3) * scale)
-                    zs.append(_r24(data, b+6) * scale)
-                if xs:
-                    cx = (min(xs)+max(xs))/2; cy = (min(ys)+max(ys))/2; cz = (min(zs)+max(zs))/2
-                    hx=(max(xs)-min(xs))/2; hy=(max(ys)-min(ys))/2; hz=(max(zs)-min(zs))/2
-                    sc = max(hx, hy, hz, 0.1)
-                    print(f'[spz] frac_bits={frac_bits} scale={scale} max_half={sc:.4f} dist={sc*2.0:.4f}')
-                    camera_params = {'cx': cx, 'cy': cy, 'cz': cz, 'distance': sc * 3.0,
-                                     'nearClip': max(0.0001, sc * 0.0001), 'farClip': max(1000, sc * 200),
-                                     'fractionalBits': int(frac_bits)}
+                if content[:4] == b'NGSP':
+                    # SPZ v4 (spz >= 3.0, which the pipeline writes) is zstd-compressed; the
+                    # browser viewer frames it from the decoded splat centres instead.
+                    print('[spz] v4 (zstd) file: camera is fitted in the browser')
+                else:
+                    data = gzip.decompress(content)  # legacy SPZ v1-3
+                    num_points = struct.unpack_from('<I', data, 8)[0]
+                    frac_bits = data[13]
+                    scale = 1.0 / (1 << frac_bits)
+                    def _r24(d, o):
+                        v = d[o] | (d[o+1] << 8) | (d[o+2] << 16)
+                        return v - 0x1000000 if v >= 0x800000 else v
+                    step = max(1, num_points // 20000)
+                    xs, ys, zs = [], [], []
+                    for i in range(0, num_points, step):
+                        b = 16 + i * 9  # positions follow the 16-byte header
+                        if b + 9 > len(data): break
+                        xs.append(_r24(data, b) * scale)
+                        ys.append(_r24(data, b+3) * scale)
+                        zs.append(_r24(data, b+6) * scale)
+                    box = _percentile_box(xs, ys, zs)
+                    if box:
+                        (cx, cy, cz), half = box
+                        sc = max(max(half), 0.1)
+                        print(f'[spz] frac_bits={frac_bits} scale={scale} max_half={sc:.4f} dist={sc*3.0:.4f}')
+                        camera_params = {'cx': cx, 'cy': cy, 'cz': cz, 'distance': sc * 3.0,
+                                         'nearClip': max(0.0001, sc * 0.0001), 'farClip': max(1000, sc * 200),
+                                         'fractionalBits': int(frac_bits)}
             except Exception as e:
                 print(f'[spz] camera parse error: {e}')
             payload = {"data": file_data, "filename": filename, "ts": __import__('time').time()}
@@ -3743,16 +3771,16 @@ def create_combined_monitor_viewer_tab():
                         def _r24(d, o):
                             v = d[o] | (d[o+1] << 8) | (d[o+2] << 16)
                             return v - 0x1000000 if v >= 0x800000 else v
-                        step = max(1, num_points // 2000)
+                        step = max(1, num_points // 20000)
                         xs, ys, zs = [], [], []
                         for i in range(0, num_points, step):
-                            b = 20 + i * 9
+                            b = 16 + i * 9  # positions follow the 16-byte header
                             if b + 9 > len(data): break
                             xs.append(_r24(data, b) * sc); ys.append(_r24(data, b+3) * sc); zs.append(_r24(data, b+6) * sc)
-                        if xs:
-                            cx = (min(xs)+max(xs))/2; cy = (min(ys)+max(ys))/2; cz = (min(zs)+max(zs))/2
-                            hx=(max(xs)-min(xs))/2; hy=(max(ys)-min(ys))/2; hz=(max(zs)-min(zs))/2
-                            radius = max(hx, hy, hz, 0.1)
+                        box = _percentile_box(xs, ys, zs)
+                        if box:
+                            (cx, cy, cz), half = box
+                            radius = max(max(half), 0.1)
                             camera_params = {'cx': cx, 'cy': cy, 'cz': cz, 'distance': radius * 3.0,
                                              'nearClip': max(0.0001, radius * 0.0001), 'farClip': max(1000, radius * 200),
                                              'fractionalBits': int(frac_bits)}
@@ -3937,7 +3965,11 @@ async () => {
     }
     console.log('PlayCanvas SDK ready, version:', window.pc.version || 'unknown');
     
-    globalThis.createSOGViewer = (fileData, fileName, fileSize, cameraParams) => {
+    // Legacy viewer. The maintained createSOGViewer is defined in the <head> script
+    // passed to launch(). Older Gradio 6 releases discarded globalThis assignments made
+    // here, but newer ones (e.g. 6.33) keep them, so this one would replace the <head>
+    // viewer and render a black canvas. Only install it if <head> didn't define one.
+    if (!globalThis.createSOGViewer) globalThis.createSOGViewer = (fileData, fileName, fileSize, cameraParams) => {
         console.log('[SOG] createSOGViewer called, fileName=', fileName, 'cameraParams=', JSON.stringify(cameraParams));
         // Try monitor tab container first, then fall back to library tab container
         const container = document.getElementById('sog-container-monitor') || document.getElementById('sog-container');
@@ -4675,6 +4707,32 @@ if __name__ == "__main__":
 // In Gradio 6, the js= param on gr.Blocks runs in a sandboxed AsyncFunction scope
 // where window/globalThis assignments don't persist to .change()/.then() JS callbacks.
 // But <head> scripts run in the real global scope, so this function IS accessible everywhere.
+
+// Per-axis 1st-99th percentile box of splat centres, in world space (toWorld maps a
+// file-space centre into out[0..2]). A splat can hold a few Gaussians far outside the
+// scene (e.g. 3DGRUT MCMC leftovers hundreds of metres away); with min/max bounds the
+// camera opens so far away that the splat is a dot.
+window._splatRobustBounds = function(pos, stride, count, toWorld) {
+    if (!pos || !(count > 0) || pos.length < stride * count) return null;
+    var step = Math.max(1, Math.floor(count / 200000));
+    var m = Math.ceil(count / step);
+    var xs = new Float64Array(m), ys = new Float64Array(m), zs = new Float64Array(m);
+    var w = [0, 0, 0], k = 0;
+    for (var i = 0; i < count; i += step) {
+        toWorld(pos[i * stride], pos[i * stride + 1], pos[i * stride + 2], w);
+        if (isFinite(w[0]) && isFinite(w[1]) && isFinite(w[2])) { xs[k] = w[0]; ys[k] = w[1]; zs[k] = w[2]; k++; }
+    }
+    if (k === 0) return null;
+    var center = [], half = [];
+    [xs, ys, zs].forEach(function(a) {
+        var s = a.subarray(0, k).sort();
+        var lo = s[Math.floor((k - 1) * 0.01)], hi = s[Math.ceil((k - 1) * 0.99)];
+        center.push((lo + hi) / 2);
+        half.push((hi - lo) / 2);
+    });
+    return { center: center, half: half, halfDiag: Math.sqrt(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]) };
+};
+
 window.createSOGViewer = function(fileData, fileName, fileSize, cameraParams) {
     // Debounce: ignore duplicate calls within 1s (Gradio fires table.select twice)
     var now = Date.now();
@@ -4815,6 +4873,21 @@ window.createSOGViewer = function(fileData, fileName, fileSize, cameraParams) {
                 var attempts = 0;
                 var tryFit = function() {
                     attempts++;
+                    // Prefer the percentile box of the splat centres; the AABB includes stray far Gaussians
+                    var res = asset.resource;
+                    if (res && res.centers && window._splatRobustBounds) {
+                        var wt = entity.getWorldTransform(), wv = new pc.Vec3();
+                        var rb = window._splatRobustBounds(res.centers, 3, Math.floor(res.centers.length / 3), function(x, y, z, out) {
+                            wv.set(x, y, z); wt.transformPoint(wv, wv); out[0] = wv.x; out[1] = wv.y; out[2] = wv.z;
+                        });
+                        if (rb && rb.halfDiag > 0) {
+                            target.set(rb.center[0], rb.center[1], rb.center[2]);
+                            sceneScale = rb.halfDiag;
+                            dist = sceneScale * 2.5;
+                            updateCam();
+                            return;
+                        }
+                    }
                     var gsplatComp = entity.gsplat;
                     var mi = gsplatComp && gsplatComp.instance && gsplatComp.instance.meshInstance;
                     var aabb = mi && mi.aabb;
@@ -4932,10 +5005,42 @@ window.createSPZViewer = async function(fileData, fileName, cameraParams) {
             });
             var cam = scene.activeCamera;
             if (!cam) { scene.createDefaultCameraOrLight(true, true, true); cam = scene.activeCamera; }
-            // Always fit camera to actual Babylon bounding box - server params give wrong scale
+            // Fit the camera to the loaded splat (the server sends no params for zstd SPZ v4)
             var fitAttempts = 0;
             var doFit = function() {
                 fitAttempts++;
+                // Frame the percentile box of the splat centres (Babylon keeps them in
+                // _splatPositions, 4 floats per splat). The bounding box below includes stray
+                // far Gaussians, which opened the view zoomed far out.
+                var gs = null;
+                scene.meshes.forEach(function(m) {
+                    if (m._splatPositions && m._vertexCount > 0 && (!gs || m._vertexCount > gs._vertexCount)) gs = m;
+                });
+                if (gs && window._splatRobustBounds) {
+                    var wm = gs.computeWorldMatrix(true), tv = new BABYLON.Vector3();
+                    var rb = window._splatRobustBounds(gs._splatPositions, 4, gs._vertexCount, function(x, y, z, out) {
+                        BABYLON.Vector3.TransformCoordinatesFromFloatsToRef(x, y, z, wm, tv);
+                        out[0] = tv.x; out[1] = tv.y; out[2] = tv.z;
+                    });
+                    if (rb && rb.halfDiag > 0) {
+                        scene.createDefaultCameraOrLight(true, true, true);
+                        cam = scene.activeCamera;
+                        // Same zoom as the bounding-box fit below: createDefaultCamera's 1.5x the box
+                        // diagonal (3x the half-diagonal), times 3.
+                        var r = rb.halfDiag * 9.0;
+                        // Setting target re-aims from the old position; restore the default front view
+                        cam.target = new BABYLON.Vector3(rb.center[0], rb.center[1], rb.center[2]);
+                        cam.alpha = -Math.PI / 2;
+                        cam.beta = Math.PI / 2;
+                        cam.radius = r;
+                        cam.lowerRadiusLimit = r * 0.0001;
+                        cam.minZ = r * 0.0001;
+                        cam.maxZ = r * 200;
+                        applyControls(cam);
+                        console.log('[SPZ] percentile fit: center=', rb.center, 'halfDiag=', rb.halfDiag, 'radius=', r);
+                        return;
+                    }
+                }
                 var totalMin = null, totalMax = null;
                 scene.meshes.forEach(function(m) {
                     if (!m.isEnabled() || !m.getBoundingInfo) return;

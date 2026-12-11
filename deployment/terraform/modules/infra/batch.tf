@@ -378,10 +378,7 @@ resource "aws_batch_compute_environment" "spot_compute_env" {
     instance_type       = [each.value.instance_type]
     bid_percentage      = 50
 
-    ec2_configuration {
-      image_type = "ECS_AL2"
-    }
-
+    # AL2 is end-of-life; all instance types are GPU, so AL2023 NVIDIA only
     ec2_configuration {
       image_type = "ECS_AL2023_NVIDIA"
     }
@@ -418,10 +415,7 @@ resource "aws_batch_compute_environment" "on_demand_compute_env" {
     desired_vcpus       = 0
     instance_type       = [each.value.instance_type]
 
-    ec2_configuration {
-      image_type = "ECS_AL2"
-    }
-
+    # AL2 is end-of-life; all instance types are GPU, so AL2023 NVIDIA only
     ec2_configuration {
       image_type = "ECS_AL2023_NVIDIA"
     }

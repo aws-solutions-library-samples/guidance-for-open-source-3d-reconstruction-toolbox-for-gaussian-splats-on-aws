@@ -28,6 +28,26 @@ import subprocess
 import sys
 import os
 
+
+# splat-transform writes SOG v3 by default since its SOG v3 release (no quats.webp,
+# new meta.json layout). Viewers on older PlayCanvas engines, including the Gradio
+# viewer (PlayCanvas 2.17), cannot read v3 and fail in GSplat parsing. Write SOG v2
+# unless SOG_VERSION says otherwise. Older splat-transform releases only write v2
+# and reject the flag, so it is only passed when the CLI lists it.
+def sog_version_args():
+    version = os.environ.get('SOG_VERSION', '2').strip()
+    if not version or version.lower() == 'default':
+        return []
+    try:
+        help_text = subprocess.run(['splat-transform', '--help'], capture_output=True,
+                                   text=True, timeout=60)
+        if '--sog-version' not in (help_text.stdout + help_text.stderr):
+            return []
+    except Exception:
+        return []
+    return ['--sog-version', version]
+
+
 def main():
     parser = argparse.ArgumentParser(description='Convert PLY file to SOG format')
     parser.add_argument('-i', '--input', required=True, help='Input PLY file path')
@@ -46,11 +66,13 @@ def main():
         output_path = os.path.join(input_dir, f"{input_name}.sog")
 
     # Build command for splat-transform
-    cmd = ['splat-transform', args.input, output_path]
+    cmd = ['splat-transform', args.input]
     if args.overwrite:
         cmd.append('-w')
     if args.cpu:
         cmd.append('-c')
+    cmd += sog_version_args()
+    cmd.append(output_path)
     
     print(f"Converting {args.input} to SOG format...")
     

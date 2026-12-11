@@ -26,6 +26,7 @@ creating splats using NerfStudio, GSplat, Colmap, etc
 import os
 import shutil
 import tarfile
+import tempfile
 import trimesh
 import cv2
 import numpy as np
@@ -1857,7 +1858,26 @@ def add_projected_observations_for_gsplat(sparse_0_path, masks_dir, log, cell_px
     if not any(os.path.isfile(os.path.join(sparse_0_path, f)) for f in ("cameras.bin", "cameras.txt")):
         log.warning(f"add_projected_observations_for_gsplat: no COLMAP model in {sparse_0_path}, skipping")
         return 0
-    rec = pycolmap.Reconstruction(sparse_0_path)
+    # Uploaded rig models: pycolmap raises IndexError("unordered_map::at") when
+    # rigs.bin/frames.bin reference a rig, sensor or image the other files don't have
+    # (e.g. a camera that is in no rig, or a model written by a different COLMAP).
+    # The projection only needs cameras, image poses and points, so fall back to
+    # reading those three files alone; pycolmap then gives every camera a trivial rig.
+    rig_fallback = False
+    try:
+        rec = pycolmap.Reconstruction(sparse_0_path)
+    except (IndexError, RuntimeError, ValueError) as e:
+        if not any(os.path.isfile(os.path.join(sparse_0_path, f)) for f in ("rigs.bin", "frames.bin")):
+            raise
+        log.warning(f"add_projected_observations_for_gsplat: pycolmap could not read {sparse_0_path} "
+                    f"({e}); reading it without rigs.bin/frames.bin")
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in ("cameras.bin", "images.bin", "points3D.bin"):
+                src = os.path.join(sparse_0_path, f)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(tmp, f))
+            rec = pycolmap.Reconstruction(tmp)
+        rig_fallback = True
     if rec.num_points3D() == 0:
         log.info("add_projected_observations_for_gsplat: model has no points, skipping")
         return 0
@@ -1945,7 +1965,9 @@ def add_projected_observations_for_gsplat(sparse_0_path, masks_dir, log, cell_px
     present = {f for f in ("rigs.bin", "frames.bin") if os.path.isfile(os.path.join(sparse_0_path, f))}
     backup = os.path.join(sparse_0_path, "no_tracks_backup")
     os.makedirs(backup, exist_ok=True)
-    for f in ("images.bin", "points3D.bin"):
+    # With the rig fallback, write_binary replaces the unreadable rigs.bin/frames.bin
+    # with trivial ones (one rig per camera), so keep the originals in the backup too.
+    for f in ("images.bin", "points3D.bin") + (("rigs.bin", "frames.bin") if rig_fallback else ()):
         src = os.path.join(sparse_0_path, f)
         if os.path.isfile(src) and not os.path.isfile(os.path.join(backup, f)):
             shutil.copy2(src, os.path.join(backup, f))

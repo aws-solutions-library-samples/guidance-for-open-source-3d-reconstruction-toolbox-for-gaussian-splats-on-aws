@@ -97,6 +97,22 @@ def run_splat_transform(cmd, output_path, is_complete) -> int:
     return result.returncode or 1
 
 
+# splat-transform writes SOG v3 chunks by default since its SOG v3 release; viewers on
+# older PlayCanvas engines can't read them. Write v2 unless SOG_VERSION says otherwise
+# (see convert_ply_to_sog.py). The flag is only passed when the CLI supports it.
+def sog_version_args() -> list:
+    version = os.environ.get("SOG_VERSION", "2").strip()
+    if not version or version.lower() == "default":
+        return []
+    try:
+        res = subprocess.run(["splat-transform", "--help"], capture_output=True, text=True, timeout=60)
+        if "--sog-version" not in (res.stdout + res.stderr):
+            return []
+    except Exception:
+        return []
+    return ["--sog-version", version]
+
+
 # Builds a 4-level LOD chain by halving Gaussians at each step, then combines
 # all levels into a single lod-meta.json streamed SOG bundle that viewers can
 # stream progressively based on camera distance and available bandwidth.
@@ -125,7 +141,7 @@ def generate_lod(input_ply: str, output_dir: str) -> int:
         cmd = ["splat-transform"]
         for path, level in lod_files:
             cmd += [path, "--tag-lod", str(level)]
-        cmd += ["-w", lod_meta_path]
+        cmd += ["-w"] + sog_version_args() + [lod_meta_path]
         print(f"Combining LOD levels: {' '.join(cmd)}")
         return run_splat_transform(cmd, lod_meta_path, lod_meta_is_complete)
 

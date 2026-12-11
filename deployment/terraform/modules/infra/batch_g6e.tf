@@ -39,10 +39,7 @@ resource "aws_batch_compute_environment" "g6e_spot_compute_env" {
     
     bid_percentage     = 50
 
-    ec2_configuration {
-      image_type = "ECS_AL2"
-    }
-
+    # AL2 is end-of-life; g6e is GPU, so AL2023 NVIDIA only
     ec2_configuration {
       image_type = "ECS_AL2023_NVIDIA"
     }

@@ -19,7 +19,8 @@
 # AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 # LIABILITY
 
-"""Generates monocular normals and scale-aligned depth maps for dn-splatter/ags-mesh training."""
+"""Generates monocular normals (MoGe-2, pre_processing/mono_normals.py) and scale-aligned
+depth maps for dn-splatter/ags-mesh training."""
 
 import argparse
 import os
@@ -713,7 +714,9 @@ def _ensure_depth_paths_all_or_none(data_dir, transforms_path):
 def main():
     parser = argparse.ArgumentParser(description="Generate normals and aligned depth for dn-splatter")
     parser.add_argument("--data-dir", required=True, help="Path to dataset root")
-    parser.add_argument("--normal-format", default="dsine", choices=["omnidata", "dsine"],
+    # MoGe-2 only: dn-splatter's own options are DSINE and Omnidata, and both have
+    # non-commercial licences (DSINE code and weights, Omnidata weights).
+    parser.add_argument("--normal-model", default="moge-2", choices=["moge-2"],
                         help="Normal estimation network to use")
     parser.add_argument("--skip-normals", action="store_true", help="Skip normal generation")
     parser.add_argument("--skip-depth", action="store_true", help="Skip depth alignment")
@@ -1016,15 +1019,15 @@ def main():
             print(f"WARNING: Could not patch normal_nerfstudio.py: {e}")
     _patch_normal_nerfstudio()
 
-    # Generate monocular normals
+    # Generate monocular normals: normals_from_pretrain/<stem>.png for the transforms.json
+    # frames, like dn-splatter's NormalsFromPretrained, in the on-disk convention of its
+    # "dsine" normal format (OpenGL camera frame), which training reads with
+    # --normal-format dsine.
     if not args.skip_normals:
-        print(f"Generating {args.normal_format} normals for {data_dir}")
-        from dn_splatter.scripts.normals_from_pretrain import NormalsFromPretrained
-        normals_generator = NormalsFromPretrained(
-            data_dir=Path(data_dir),
-            normal_format=args.normal_format,
-        )
-        normals_generator.main()
+        print(f"Generating {args.normal_model} normals for {data_dir}")
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'pre_processing')))
+        from mono_normals import write_dn_splatter_normals
+        write_dn_splatter_normals(data_dir)
 
     # Convert raw ARKit LiDAR depth (depths/<stem>_depth*.bin, float32 meters at the
     # sensor's native resolution, e.g. 256x192) into depth/<image_stem>.png uint16 mm
@@ -1377,7 +1380,9 @@ def main():
         mask_generator = DepthNormalConsistency(
             data_dir=Path(data_dir),
             transforms_name="transforms.json",
-            normal_format=args.normal_format,
+            # dn-splatter's name for the on-disk convention of normals_from_pretrain/
+            # (OpenGL camera frame), which mono_normals.py writes; not the DSINE model.
+            normal_format="dsine",
         )
         mask_generator.main()
 
