@@ -763,10 +763,14 @@ RUN pip install --no-cache-dir --no-deps diffusers && pip install --no-cache-dir
 
 # Final NumPy constraint to fix Numba compatibility (requires NumPy < 2.0)
 # Pin Pillow < 10.0.0 last to prevent NerfStudio pil_to_numpy breakage (ImagingCore.setimage API change)
+# Pin pyarrow < 26: pyarrow 26 (Oct 2026) refuses to import on NumPy 1.x, and Map-Anything's
+# demo_colmap.py imports rerun (mapanything.utils.viz), which imports pyarrow. rerun-sdk's own
+# "numpy1" extra pins the same range.
 # Remove torchaudio if installed by transitive deps — it pulls a CUDA 13.0 build that mismatches
 # PyTorch 13.2 and breaks diffusers/transformers imports via torchaudio._extension CUDA version check
 RUN pip install --force-reinstall --no-cache-dir 'numpy<2.0,>=1.26.4' 'moviepy==1.0.3' 'Pillow>=9.4.0,<10.0.0' \
-    && pip uninstall -y torchaudio || true
+        'pyarrow>=18,<26' \
+    && (pip uninstall -y torchaudio || true)
 
 # sharp-frame-extractor (installed --no-deps above; it declares numpy>=2.4) must work on
 # the NumPy 1.x the training stack needs: score frames with its Tenengrad analyzer.
@@ -781,6 +785,12 @@ print('sharp-frame-extractor OK on numpy', np.__version__, 'scores', s)"
 RUN python -c "import numpy as np; assert np.__version__.startswith('1.'), np.__version__; \
 import utils3d_moge; from moge.model.v2 import MoGeModel; \
 print('MoGe-2 import OK on numpy', np.__version__)"
+
+# Map-Anything reconstruction imports rerun -> pyarrow at startup (demo_colmap.py), so a
+# pyarrow that needs NumPy 2 fails every Map-Anything job. Fail the build instead.
+RUN python -c "import numpy as np; assert np.__version__.startswith('1.'), np.__version__; \
+import pyarrow; from mapanything.utils.viz import predictions_to_glb; \
+print('Map-Anything viz import OK on numpy', np.__version__, 'pyarrow', pyarrow.__version__)"
 
 # Aggressively remove xformers completely after ALL installations
 RUN pip uninstall -y xformers || true && \

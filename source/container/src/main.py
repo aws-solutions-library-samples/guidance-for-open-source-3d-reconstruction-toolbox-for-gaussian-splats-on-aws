@@ -4261,14 +4261,18 @@ if __name__ == "__main__":
     ##################################
     try:
         if config['MODEL'] != "nerfacto":
-            # Faster-GS, like 3DGRUT, outputs in the raw COLMAP world frame (y-down)
-            if config['MODEL'] not in ("3dgut", "3dgrt", "faster-gs"):
-                # gsplat-depth uses --no-normalize-world-space (raw COLMAP/OpenCV space)
-                # nerfstudio models use OpenGL-normalized space
-                rotation = '-90,0,0' if IS_GSPLAT_DEPTH else '270,0,180'
-            else:
-                # 3DGRUT outputs need 180° on right and up axes for PlayCanvas viewer
+            # 3DGRUT and Faster-GS output in the raw COLMAP world frame (y-down). So does
+            # gsplat (gsplat-depth, multi-GPU) with PRESERVE_SCENE_SCALE, which trains with
+            # --no-normalize-world-space; the '-90,0,0' it used to get laid those splats on
+            # their side (z-up), e.g. every uploaded COLMAP model (AtlasMobile zips).
+            preserve_scale = config.get('PRESERVE_SCENE_SCALE', 'false').lower() == 'true'
+            gsplat_raw_frame = (ENABLE_MULTI_GPU == "true" or IS_GSPLAT_DEPTH) and preserve_scale
+            if config['MODEL'] in ("3dgut", "3dgrt", "faster-gs") or gsplat_raw_frame:
+                # 180° on the right and up axes for the PlayCanvas viewer
                 rotation = '180,180,0'
+            else:
+                # normalized gsplat-depth, and nerfstudio models (OpenGL-normalized space)
+                rotation = '-90,0,0' if IS_GSPLAT_DEPTH else '270,0,180'
             if rotation:
                 args = [
                     orig_ply_path,
@@ -4349,13 +4353,16 @@ if __name__ == "__main__":
     ##################################
     try:
         if config['ENABLE_SOG'] == "true" and config['MODEL'] != "nerfacto":
-            if config['MODEL'] not in ("3dgut", "3dgrt", "faster-gs"):
-                # gsplat-depth uses --no-normalize-world-space (raw COLMAP/OpenCV space)
-                # nerfstudio models use OpenGL-normalized space
-                rotation = '-90,0,0' if IS_GSPLAT_DEPTH else '270,0,180'
-            else:
-                # 3DGRUT outputs need 180° on right and up axes for PlayCanvas viewer
+            # Same rotation as the PLY (see Ply-Rotation): raw COLMAP frame for 3DGRUT,
+            # Faster-GS and gsplat with PRESERVE_SCENE_SCALE (--no-normalize-world-space)
+            preserve_scale = config.get('PRESERVE_SCENE_SCALE', 'false').lower() == 'true'
+            gsplat_raw_frame = (ENABLE_MULTI_GPU == "true" or IS_GSPLAT_DEPTH) and preserve_scale
+            if config['MODEL'] in ("3dgut", "3dgrt", "faster-gs") or gsplat_raw_frame:
+                # 180° on the right and up axes for the PlayCanvas viewer
                 rotation = '180,180,0'
+            else:
+                # normalized gsplat-depth, and nerfstudio models (OpenGL-normalized space)
+                rotation = '-90,0,0' if IS_GSPLAT_DEPTH else '270,0,180'
             if rotation:
                 args = [
                     sog_ply_path,
@@ -4577,13 +4584,14 @@ if __name__ == "__main__":
     ##################################
     try:
         if config['MODEL'] != "nerfacto" and config['ENABLE_SPZ'] == "true":
-            if config['MODEL'] not in ("3dgut", "3dgrt", "faster-gs"):
-                is_lhyu = config.get('SPZ_COORDS', 'rhyu') == 'lhyu'
-                preserve_scale = config.get('PRESERVE_SCENE_SCALE', 'false').lower() == 'true'
-                if (ENABLE_MULTI_GPU == "true" or IS_GSPLAT_DEPTH) and preserve_scale:
-                    # gsplat raw COLMAP space (--no-normalize-world-space)
-                    rotation = '-90,0,180' if is_lhyu else '-90,0,0'
-                elif ENABLE_MULTI_GPU == "true" or IS_GSPLAT_DEPTH:
+            is_lhyu = config.get('SPZ_COORDS', 'rhyu') == 'lhyu'
+            preserve_scale = config.get('PRESERVE_SCENE_SCALE', 'false').lower() == 'true'
+            # gsplat with --no-normalize-world-space trains in the raw COLMAP frame, like
+            # 3DGRUT, so it gets 3DGRUT's rotation (its '-90,0,180' / '-90,0,0' laid the
+            # SPZ on its side)
+            gsplat_raw_frame = (ENABLE_MULTI_GPU == "true" or IS_GSPLAT_DEPTH) and preserve_scale
+            if config['MODEL'] not in ("3dgut", "3dgrt", "faster-gs") and not gsplat_raw_frame:
+                if ENABLE_MULTI_GPU == "true" or IS_GSPLAT_DEPTH:
                     # gsplat normalized: spz.ply copied from orig.ply (rhyu space)
                     # Apply 180,0,0 to match the orientation Babylon.js SPZ expects
                     rotation = '180,0,0'
@@ -4591,14 +4599,14 @@ if __name__ == "__main__":
                     # nerfstudio OpenGL-space
                     rotation = '90,0,180' if is_lhyu else '270,0,0'
             else:
-                # 3DGRUT / Faster-GS train in the raw COLMAP frame (x right, y down, z forward).
+                # 3DGRUT / Faster-GS (and gsplat with PRESERVE_SCENE_SCALE) train in the raw
+                # COLMAP frame (x right, y down, z forward).
                 # rhyu: 180° on the up axis for the viewer.
                 # lhyu SPZs are for Babylon.js, which flips y when it loads an SPZ, so the SPZ
                 # has to stay in the y-down COLMAP frame, which is what the nerfstudio lhyu
                 # branch above produces. The lhyu transform (-180,180,0) turns the splat 180°
                 # about z, so turn it back; without this Babylon showed it rolled 180° about
                 # the view axis (upside down).
-                is_lhyu = config.get('SPZ_COORDS', 'rhyu') == 'lhyu'
                 rotation = '0,0,180' if is_lhyu else '0,180,0'
             if rotation:
                 args = [
