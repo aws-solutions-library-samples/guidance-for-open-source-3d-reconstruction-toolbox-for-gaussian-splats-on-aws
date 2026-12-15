@@ -223,6 +223,29 @@ def _find_mask(masks_dir: str, depth_fname: str) -> str | None:
     return None
 
 
+def _flat_key(rel_stem: str) -> str:
+    """A relative path without its extension, with the folders joined by '_': the
+    names gsplat-depth's flatten_images_for_gsplat gives images in camera folders."""
+    return rel_stem.replace(os.sep, "/").replace("/", "_")
+
+
+def _index_images(images_dir: str) -> dict:
+    """Flattened relative stem -> image path relative to images_dir. When one stem
+    has several image files, the first extension in IMAGE_EXTS wins."""
+    rank = {ext: i for i, ext in enumerate(IMAGE_EXTS)}
+    best = {}
+    for root, _, files in os.walk(images_dir):
+        for f in files:
+            ext = os.path.splitext(f)[1].lower()
+            if ext not in rank:
+                continue
+            rel = os.path.relpath(os.path.join(root, f), images_dir)
+            key = _flat_key(os.path.splitext(rel)[0])
+            if key not in best or rank[ext] < best[key][0]:
+                best[key] = (rank[ext], rel)
+    return {key: rel for key, (_, rel) in best.items()}
+
+
 def enhance_depth_dir(depth_dir: str, images_dir: str, masks_dir: str | None, device: str) -> None:
     """Enhance all uint16 PNG depth images in depth_dir using matching RGB images.
 
@@ -230,9 +253,12 @@ def enhance_depth_dir(depth_dir: str, images_dir: str, masks_dir: str | None, de
         depth_dir:  Directory of uint16 mm PNG depth images. Originals are copied
                     once to <depth_dir>_raw and always read from there; enhanced
                     maps are written to depth_dir.
-        images_dir: Directory containing matching RGB images (same stem, any image ext).
-        masks_dir:  Optional directory containing mask PNGs (white=valid, black=masked).
-                    Supports both plain (<stem>.png) and COLMAP (<stem>.png.png) naming.
+        images_dir: Directory containing matching RGB images: same relative path and
+                    stem (any image ext), or the same name with the camera folders
+                    flattened (depth/<camera>_<frame>.png for images/<camera>/<frame>.jpg,
+                    or the other way round).
+        masks_dir:  Optional directory containing mask PNGs (white=valid, black=masked),
+                    named after the image (COLMAP <image name>.png, or <image stem>.png).
         device:     Torch device string ('cuda' or 'cpu').
     """
     import shutil
@@ -280,6 +306,7 @@ def enhance_depth_dir(depth_dir: str, images_dir: str, masks_dir: str | None, de
     enhanced = 0
     skipped = 0
     rel_errors, cov_in, cov_out = [], [], []
+    rgb_index = None  # flattened image names, built on the first depth map without an exact match
     for rel_path in depth_files:
         raw_path = os.path.join(raw_dir, rel_path)
         depth_path = os.path.join(depth_dir, rel_path)
@@ -295,18 +322,33 @@ def enhance_depth_dir(depth_dir: str, images_dir: str, masks_dir: str | None, de
             if os.path.exists(candidate):
                 rgb_path = candidate
                 break
+        # Rig uploads keep their images in camera folders (images/<camera>/<frame>.webp),
+        # and gsplat-depth flattens them only at training time, while their depth maps
+        # can be flat (depth/<camera>_<frame>.png), or the other way round. Match on the
+        # flattened name too, as fuse_depth_points.py does.
+        if rgb_path is None:
+            if rgb_index is None:
+                rgb_index = _index_images(images_dir)
+            rgb_rel = rgb_index.get(_flat_key(os.path.join(subdir, stem)))
+            if rgb_rel:
+                rgb_path = os.path.join(images_dir, rgb_rel)
 
         if rgb_path is None:
             print(f"  WARNING: No matching RGB for {rel_path}, skipping.")
             skipped += 1
             continue
 
-        # Find matching mask (supports both flat and subdirectory layouts)
+        # Find matching mask: masks are named after the image (COLMAP: <image name>.png,
+        # e.g. frame.jpg.png; plain: <image stem>.png) in the image's folder. Older
+        # layouts named them after the depth map.
         mask_path = None
         if masks_dir:
+            rgb_rel = os.path.relpath(rgb_path, images_dir)
             for candidate in (
-                os.path.join(masks_dir, subdir, fname + ".png"),  # COLMAP: <name>.png.png
-                os.path.join(masks_dir, subdir, fname),           # plain:  <name>.png
+                os.path.join(masks_dir, rgb_rel + ".png"),
+                os.path.join(masks_dir, os.path.splitext(rgb_rel)[0] + ".png"),
+                os.path.join(masks_dir, subdir, fname + ".png"),
+                os.path.join(masks_dir, subdir, fname),
             ):
                 if os.path.exists(candidate):
                     mask_path = candidate

@@ -34,8 +34,11 @@ into points3D:
    (spread p75/p25 above 1.3, e.g. a wrong rotation) are left out.
 3. Back-project the depth pixels with the model's pose and intrinsics: no depth
    edges (3x3 spread < 5% of the depth), masked pixels (masks/, black) left out.
+   Large datasets keep at most SAMPLES_PER_TARGET_POINT x `target` samples in total.
 4. Average them in voxels seen by at least two depth samples (1-5 cm, scaled to
-   the model unit), up to `target` points.
+   the model unit), up to `target` points. Large scenes, where even 5 cm voxels
+   give more than twice `target`, continue with 7 cm - 1 m voxels (gsplat starts
+   one Gaussian per point).
 5. Replace the model's points near the fused cloud (within two voxels) with it and
    keep the others, so parts of the scene without depth maps keep their points.
 
@@ -57,6 +60,33 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bundle_adjust_model import find_mask, has_pose, voxel_downsample, VOXEL_SIZES_M  # noqa: E402
 
 DEPTH_EXTS = (".png", ".npy", ".tif", ".tiff")
+# bundle_adjust_model's 1-5 cm voxels suit room-sized captures. On large scenes even
+# 5 cm voxels give tens of millions of points, and gsplat starts one Gaussian per point:
+# 1,578 depth maps of a street-sized scene fused into 35 M points, and training ran out
+# of memory on a 48 GB GPU at the first step. Those scenes continue with these sizes.
+LARGE_SCENE_VOXEL_SIZES_M = (0.07, 0.1, 0.14, 0.2, 0.28, 0.4, 0.56, 0.8, 1.0)
+# All depth maps together keep at most this many samples per target point (still many
+# per voxel), which bounds the voxel search's memory and time on large datasets.
+SAMPLES_PER_TARGET_POINT = 100
+
+
+def fuse_voxels(xyz, rgb, target, scale, rng):
+    """Fused points from the depth samples: voxel_downsample with bundle_adjust_model's
+    1-5 cm voxels (scaled to the model unit) and, when that leaves more than twice
+    `target` points, with LARGE_SCENE_VOXEL_SIZES_M; a random `target` of the voxels
+    if even 1 m voxels leave more than twice `target`.
+    Returns (points, colours, voxel size, voxels dropped at random)."""
+    P, C, voxel = voxel_downsample(xyz, rgb, target, min_count=2,
+                                   sizes=tuple(v * scale for v in VOXEL_SIZES_M))
+    if len(P) > 2 * target:
+        P, C, voxel = voxel_downsample(xyz, rgb, target, min_count=2,
+                                       sizes=tuple(v * scale for v in LARGE_SCENE_VOXEL_SIZES_M))
+    dropped = 0
+    if len(P) > 2 * target:
+        k = np.sort(rng.choice(len(P), target, replace=False))
+        dropped = len(P) - target
+        P, C = P[k], C[k]
+    return P, C, voxel, dropped
 
 
 def _read_model(pycolmap, model_dir, log):
@@ -101,7 +131,9 @@ def _pair_depth_maps(rec, depth_dir):
         if not has_pose(img):
             continue
         stem = os.path.splitext(img.name)[0].replace("\\", "/")
-        for key in (stem, stem.replace("/", "_")):
+        # A set: for a flat name both keys are the same, and listing the image twice
+        # made it look ambiguous (len(ids) == 2), so flat datasets never paired.
+        for key in {stem, stem.replace("/", "_")}:
             by_key.setdefault(key, []).append(iid)
     pairs = []
     for root, _, files in os.walk(depth_dir):
@@ -211,6 +243,10 @@ def fuse_depth_into_model(model_dir, depth_dir, image_dir, masks_dir, log=print,
                                                f"({len(pairs)} maps, {left_out} disagree or see no points)"}
     scale = float(np.median(all_r))
 
+    # Samples per depth map: max_samples_per_image, less on large datasets so that all
+    # maps together keep at most SAMPLES_PER_TARGET_POINT x target samples.
+    per_map = int(min(max_samples_per_image,
+                      max(1000, SAMPLES_PER_TARGET_POINT * target // max(1, len(depths)))))
     xyz, rgb = [], []
     for iid, (path, d) in depths.items():
         f = float(np.clip(np.median(ratios[iid]) / scale, 1 - max_factor_dev, 1 + max_factor_dev))
@@ -224,8 +260,8 @@ def fuse_depth_into_model(model_dir, depth_dir, image_dir, masks_dir, log=print,
             if m is not None and m.min() <= 127:
                 mask = m
         X, C = _backproject(rec, iid, d_model, color, mask)
-        if len(X) > max_samples_per_image:
-            k = rng.choice(len(X), max_samples_per_image, replace=False)
+        if len(X) > per_map:
+            k = rng.choice(len(X), per_map, replace=False)
             X, C = X[k], C[k]
         xyz.append(X)
         rgb.append(C)
@@ -235,8 +271,7 @@ def fuse_depth_into_model(model_dir, depth_dir, image_dir, masks_dir, log=print,
     rgb = np.concatenate(rgb)
 
     # Voxel sizes are metres for metric depth; scale them to the model unit.
-    sizes = tuple(v * scale for v in VOXEL_SIZES_M)
-    P, Cf, voxel = voxel_downsample(xyz, rgb, target, min_count=2, sizes=sizes)
+    P, Cf, voxel, dropped = fuse_voxels(xyz, rgb, target, scale, rng)
     if len(P) < 1000:
         return {"status": "skipped", "reason": f"the fused cloud has only {len(P)} points"}
 
@@ -264,13 +299,19 @@ def fuse_depth_into_model(model_dir, depth_dir, image_dir, masks_dir, log=print,
             os.remove(os.path.join(model_dir, f))
 
     info = {"status": "fused", "depth_maps": len(depths), "left_out": left_out,
-            "depth_unit_scale": scale, "samples": int(len(xyz)), "fused_points": int(len(P)),
+            "depth_unit_scale": scale, "samples": int(len(xyz)), "samples_per_map_max": per_map,
+            "fused_points": int(len(P)), "voxels_dropped_at_random": int(dropped),
             "kept_points": int(len(keep_xyz)), "replaced_points": int(near.sum()),
             "voxel": float(voxel), "backup": backup}
+    notes = ""
+    if per_map < max_samples_per_image:
+        notes += f", at most {per_map:,} samples per map"
+    if dropped:
+        notes += f", {dropped:,} voxels dropped at random to stay at {target:,} points"
     log(f"Fused {len(depths)} depth maps ({left_out} left out) into {model_dir}: {len(xyz):,} samples -> "
-        f"{len(P):,} points (voxel {voxel:.4g} model units, >= 2 samples each); kept {len(keep_xyz):,} "
-        f"model points away from them, replaced {int(near.sum()):,}; depth unit x{scale:.4f}; "
-        f"original model in {backup}")
+        f"{len(P):,} points (voxel {voxel:.4g} model units, >= 2 samples each{notes}); kept "
+        f"{len(keep_xyz):,} model points away from them, replaced {int(near.sum()):,}; depth unit "
+        f"x{scale:.4f}; original model in {backup}")
     return info
 
 

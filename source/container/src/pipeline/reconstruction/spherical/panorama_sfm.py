@@ -501,7 +501,7 @@ def run(args: argparse.Namespace) -> None:
             if args.object_action == "remove":
                 try:
                     subprocess.run(
-                        [sys.executable, "-m", "segmentation.remove_object_using_mask",
+                        [sys.executable, "-m", "pre_processing.segmentation.remove_object_using_mask",
                          "-oi", str(tmp_images), "-om", str(tmp_masks),
                          "-od", str(subfolder_masked)],
                         check=True,

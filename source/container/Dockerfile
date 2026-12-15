@@ -822,6 +822,31 @@ RUN mkdir -p /opt/gsplat_pycolmap \
     && rm -rf /opt/gsplat_pycolmap/numpy* /opt/gsplat_pycolmap/scipy* \
     && pip install --target=/opt/gsplat_pycolmap --upgrade 'numpy==1.26.4'
 
+# gsplat's simple_trainer reads each image's EXIF exposure (for PPISP) with
+# examples/exif.py, which only treats piexif.InvalidImageDataError (PNG) as "no EXIF".
+# For a WebP without metadata (no VP8X header) piexif raises ValueError("doesnot have
+# exif"), which stopped every gsplat-depth run on such WebP images. Treat any EXIF read
+# error as "no exposure data", as 3DGRUT's reader does, and test it on such a WebP.
+# Patched here rather than in patch_gsplat.py so the change doesn't rebuild COLMAP.
+RUN printf '%s\n' '' '' \
+        '# Added by the toolbox Dockerfile: unreadable EXIF means no exposure data.' \
+        '_compute_exposure_from_exif_unguarded = compute_exposure_from_exif' \
+        '' '' \
+        'def compute_exposure_from_exif(path):' \
+        '    try:' \
+        '        return _compute_exposure_from_exif_unguarded(path)' \
+        '    except Exception:  # e.g. WebP without a VP8X header (ValueError), 0/0 values' \
+        '        return None' \
+        >> ${CODE_PATH}/gsplat/examples/exif.py \
+    && cd ${CODE_PATH}/gsplat/examples \
+    && python -c "import piexif; from PIL import Image; im = Image.new('RGB', (16, 16)); \
+im.save('/tmp/no_exif.webp', lossless=True); \
+im.save('/tmp/exif.jpg', exif=piexif.dump({'0th': {}, 'Exif': {33434: (1, 125), 33437: (18, 10), 34855: 200}})); \
+from exif import compute_exposure_from_exif as f; e = f('/tmp/exif.jpg'); \
+assert f('/tmp/no_exif.webp') is None and isinstance(e, float), e; \
+print('gsplat EXIF reader OK: WebP without EXIF -> None, JPEG with EXIF ->', round(e, 3), 'EV')" \
+    && rm -f /tmp/no_exif.webp /tmp/exif.jpg
+
 # Copy over application files
 RUN mkdir -p ${CODE_PATH}/reconstruction ${CODE_PATH}/training ${CODE_PATH}/spherical \
     ${CODE_PATH}/pre_processing/segmentation ${CODE_PATH}/pre_processing/video \

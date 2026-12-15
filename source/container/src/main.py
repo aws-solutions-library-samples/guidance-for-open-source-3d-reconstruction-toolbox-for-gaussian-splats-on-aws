@@ -3229,6 +3229,12 @@ if __name__ == "__main__":
                     args.extend(["--post_processing", "ppisp", "--batch_size", "1"])
                 elif isp_mode == "bilagrid":
                     args.extend(["--post_processing", "bilateral_grid"])
+                # simple_trainer reads every image's EXIF exposure at startup (load_exposure,
+                # on by default), but only PPISP uses it. Skip it for other runs: for WebP
+                # images it reads each whole file, and its reader crashed every run on WebP
+                # images without metadata (piexif raises ValueError("doesnot have exif")).
+                if isp_mode != "ppisp":
+                    args.append("--no-load-exposure")
                 # absgrad only exists on gsplat's DefaultStrategy; MCMCStrategy has no such
                 # option and simple_trainer exits with code 2 ("Unrecognized options").
                 if ENABLE_ABSGRAD and model == "default":
@@ -3287,6 +3293,8 @@ if __name__ == "__main__":
                     eval_args.extend(["--post_processing", "ppisp", "--batch_size", "1"])
                 elif isp_mode == "bilagrid":
                     eval_args.extend(["--post_processing", "bilateral_grid"])
+                if isp_mode != "ppisp":
+                    eval_args.append("--no-load-exposure")  # as for training, above
                 pipeline.create_component(
                     name="GSplat-Metrics",
                     comp_type=ComponentType.TRAINING,
@@ -3608,6 +3616,9 @@ if __name__ == "__main__":
                     log.info("PPISP not supported with multi-GPU gsplat (requires single GPU), skipping")
                 elif isp_mode == "bilagrid":
                     log.info("Bilateral grid not supported with multi-GPU gsplat (requires single GPU), skipping")
+                # The EXIF exposure prior is only used by PPISP, which multi-GPU can't run:
+                # don't read every image's EXIF (see the single-GPU branch)
+                args.append("--no-load-exposure")
                 # absgrad only exists on gsplat's DefaultStrategy (not MCMCStrategy)
                 if ENABLE_ABSGRAD and model == "default":
                     # Absolute gradients are larger than the default (signed, cancelling)
@@ -3642,6 +3653,7 @@ if __name__ == "__main__":
                 ]
                 if config.get('PRESERVE_SCENE_SCALE', 'false').lower() == 'true':
                     eval_args.append("--no-normalize-world-space")
+                eval_args.append("--no-load-exposure")
                 if isp_mode == "bilagrid":
                     log.info("Bilateral grid not supported with multi-GPU gsplat (requires single GPU), skipping eval post_processing")
                 pipeline.create_component(
