@@ -442,6 +442,62 @@ def gsplat_normal_prior_args(config, sparse_dir, image_dir, train_args, code_dir
     return args
 
 
+GENERATIVE_VIEW_TYPES = ("dolly", "extend", "orbit", "crane")
+
+
+def generative_refine_args(config, data_dir, result_dir, log):
+    """Arguments of training/run_generative_refine.sh (generative_refine.py, GENERATIVE_REFINE)
+    from the GENERATIVE_* settings. Values that aren't numbers or are out of range fall
+    back to the defaults with a warning, so a typo can't stop the step at argument
+    parsing. The prompt is passed in the environment (GENERATIVE_PROMPT): component
+    arguments can't contain characters like $ or ;."""
+    def _number(name, default, lo, hi, cast=float):
+        raw = str(config.get(name, '')).strip()
+        if raw in ('', 'none', 'default'):
+            return cast(default)
+        try:
+            value = cast(float(raw))
+        except (TypeError, ValueError):
+            log.warning(f"{name}={raw!r} is not a number, using {default}")
+            return cast(default)
+        if not lo <= value <= hi:
+            log.warning(f"{name}={value} is outside {lo}-{hi}, using {default}")
+            return cast(default)
+        return value
+
+    types = [t for t in re.split(r"[,\s]+", str(config.get('GENERATIVE_VIEW_TYPES', 'dolly,extend')).lower()) if t]
+    if not types or any(t not in GENERATIVE_VIEW_TYPES for t in types):
+        log.warning(f"GENERATIVE_VIEW_TYPES={config.get('GENERATIVE_VIEW_TYPES')!r}: use "
+                    f"{', '.join(GENERATIVE_VIEW_TYPES)}; using dolly,extend")
+        types = ["dolly", "extend"]
+    steps = _number('GENERATIVE_REFINE_STEPS', 300, 10, 5000, int)
+    args = ["--data-dir", data_dir, "--result-dir", result_dir,
+            "--view-types", ",".join(dict.fromkeys(types)),
+            "--max-views", str(_number('GENERATIVE_MAX_VIEWS', 24, 1, 100, int)),
+            "--strength", f"{_number('GENERATIVE_STRENGTH', 0.8, 0.05, 1.0):g}",
+            "--num-steps", str(_number('GENERATIVE_STEPS', 40, 4, 200, int)),
+            "--guidance-scale", f"{_number('GENERATIVE_GUIDANCE_SCALE', 4.0, 1.0, 20.0):g}",
+            "--reference-views", str(_number('GENERATIVE_REFERENCE_VIEWS', 2, 0, 4, int)),
+            "--max-side", str(_number('GENERATIVE_MAX_SIDE', 1024, 256, 2048, int)),
+            "--refine-steps", str(steps), "--first-refine-steps", str(2 * steps),
+            "--time-limit-min", f"{_number('GENERATIVE_TIME_LIMIT_MIN', 90, 1, 1440):g}"]
+    # Another FLUX.2 [klein] checkpoint (Flux2KleinPipeline). Check its licence: the
+    # klein 9B models are non-commercial; the default 4B Base is Apache-2.0.
+    model = str(config.get('GENERATIVE_MODEL', '')).strip()
+    revision = str(config.get('GENERATIVE_MODEL_REVISION', '')).strip()
+    if model:
+        args.extend(["--model-id", model, "--model-revision", revision or "main"])
+        log.info(f"Generative-Refine model: {model}@{revision or 'main (not pinned)'}")
+    elif revision:
+        args.extend(["--model-revision", revision])
+    extra = str(config.get('GENERATIVE_EXTRA_ARGS', '')).strip()
+    if extra and extra.lower() != 'none':
+        import shlex as _shlex
+        args.extend(_shlex.split(extra))
+        log.info(f"Generative-Refine extra args (GENERATIVE_EXTRA_ARGS): {_shlex.split(extra)}")
+    return args
+
+
 # MCMC Gaussian cap estimate (splatfacto-mcmc, gsplat-depth-mcmc, multi-GPU gsplat mcmc).
 # MCMC starts with one Gaussian per SfM point and only adds Gaussians up to the cap,
 # so the cap must leave room to grow above the point count.
@@ -869,6 +925,10 @@ if __name__ == "__main__":
         # Generated training masks (masks/, white = keep): lens flare first, then sky.
         REMOVE_LENS_FLARE = config.get('REMOVE_LENS_FLARE', 'false').lower() == 'true'
         REMOVE_SKY = config.get('REMOVE_SKY', 'false').lower() == 'true'
+        # FreeFix-style generative refinement of gsplat splats after training
+        # (training/generative_refine.py: FLUX.2 [klein] 4B Base + MoGe-2, both commercial-use)
+        GENERATIVE_REFINE = config.get('GENERATIVE_REFINE', 'false').lower() == 'true'
+        generative_refine_added = False
         # Video input: motion-adaptive keyframes (adaptive_video_to_images.py) instead of
         # regular intervals. Combines with FILTER_BLURRY_IMAGES (sharpest frame per block).
         ADAPTIVE_FRAME_EXTRACTION = config.get('ADAPTIVE_FRAME_EXTRACTION', 'false').lower() == 'true'
@@ -1172,9 +1232,14 @@ if __name__ == "__main__":
                 dir_path = os.path.join(config['DATASET_PATH'], config['FILENAME'])
                 _subs = [d for d in os.listdir(dir_path) if os.path.isdir(os.path.join(dir_path, d))]
                 _roots = [dir_path] + ([os.path.join(dir_path, _subs[0])] if len(_subs) == 1 else [])
+                # or several such exports, one folder each (merged below, merge_sessions.py)
+                _pre_dir = os.path.join(current_dir_path, 'pre_processing')
+                if _pre_dir not in sys.path:
+                    sys.path.insert(0, _pre_dir)
+                from merge_sessions import find_sessions as _find_sessions
                 if any((os.path.isdir(os.path.join(_r, 'images')) or os.path.isdir(os.path.join(_r, 'colmap', 'images')))
                        and (os.path.isdir(os.path.join(_r, 'sparse')) or os.path.isdir(os.path.join(_r, 'colmap', 'sparse')))
-                       for _r in _roots):
+                       for _r in _roots) or any(_find_sessions(_r) for _r in _roots):
                     colmap_zip_found = True
                     log.info(f"Detected pre-extracted COLMAP reconstruction directory: {config['FILENAME']}")
                 else:
@@ -1250,6 +1315,40 @@ if __name__ == "__main__":
             else:
                 extract_source = temp_path
 
+            # Several capture sessions in one upload, one folder each (e.g. one AtlasMobile
+            # export per area, each seeing part of the next area): register them to each
+            # other and merge them into one COLMAP model in the frame of the session with the
+            # most images (pre_processing/merge_sessions.py). The merged model has the layout
+            # of a single export, so it takes the normal path below, and
+            # BUNDLE_ADJUST_COLMAP_MODEL refines the poses of all sessions together.
+            _pre_dir = os.path.join(current_dir_path, 'pre_processing')
+            if _pre_dir not in sys.path:
+                sys.path.insert(0, _pre_dir)
+            from merge_sessions import find_sessions as _find_sessions
+            _sessions = _find_sessions(extract_source)
+            if _sessions:
+                _merged_root = os.path.join(temp_path, '_merged_sessions')
+                log.info(f"The upload holds {len(_sessions)} capture sessions "
+                         f"({', '.join(_n for _n, _ in _sessions)}): registering and merging them into one model")
+                _cmd = [sys.executable, os.path.join(_pre_dir, 'merge_sessions.py'), '--sessions'] + \
+                    [_p for _, _p in _sessions] + ['--output', _merged_root, '--transfer', 'move']
+                _tail = []
+                _proc = subprocess.Popen(_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                         encoding='utf-8', errors='replace', cwd=_pre_dir)
+                for _line in _proc.stdout:
+                    _line = _line.rstrip()
+                    if _line:
+                        log.info(_line)
+                        _tail = (_tail + [_line])[-3:]
+                if _proc.wait() != 0:
+                    raise RuntimeError(pipeline.report_error(
+                        706, f"Could not merge the {len(_sessions)} capture sessions in {config['FILENAME']}: "
+                             f"{' '.join(_tail)}"))
+                extract_source = _merged_root
+                if config.get('BUNDLE_ADJUST_COLMAP_MODEL', 'false').lower() != 'true':
+                    log.warning("BUNDLE_ADJUST_COLMAP_MODEL is off: the merged sessions keep the poses of the "
+                                "registration and their own ARKit drift; turn it on to refine them all together")
+
             # Auto-detect and normalize vendor-specific dataset layouts
             import sys as _sys
             _norm_dir = os.path.join(current_dir_path, 'pre_processing')
@@ -1262,7 +1361,30 @@ if __name__ == "__main__":
                 for _k, _v in _norm_result.config_overrides.items():
                     config[_k] = _v
                     log.info(f"  Config override applied: {_k}={_v}")
-            
+
+            # An area of a site (merge_sessions.py --per-area writes site_area.json): its model
+            # is in the site frame, which the splat must keep so post_processing/assemble_site.py
+            # can put the areas together. Bundle adjustment here would rescale the area to its
+            # LiDAR and move it off its neighbours, so it is off; merge_sessions.py --per-area
+            # --bundle-adjust adjusts each area before placing it.
+            for _sa in (os.path.join(extract_source, 'site_area.json'),
+                        os.path.join(extract_source, 'colmap', 'site_area.json')):
+                if os.path.isfile(_sa):
+                    try:
+                        with open(_sa) as _sf:
+                            _saj = _json.load(_sf)
+                    except (OSError, ValueError):
+                        _saj = {}
+                    config['PRESERVE_SCENE_SCALE'] = 'true'
+                    config['BUNDLE_ADJUST_COLMAP_MODEL'] = 'false'
+                    BUNDLE_ADJUST_COLMAP_MODEL = False  # read at startup; the BA component is added later
+                    log.info(f"Area '{_saj.get('area', '?')}' of a site: PRESERVE_SCENE_SCALE=true (the splat stays in "
+                             f"the site frame) and BUNDLE_ADJUST_COLMAP_MODEL=false (bundle adjustment would "
+                             f"move the area off its neighbours; the site step "
+                             + ("adjusted it before placing it)" if _saj.get('bundle_adjusted') == 'refined'
+                                else "did not adjust it: run merge_sessions.py --per-area --bundle-adjust)"))
+                    break
+
             # Verify required COLMAP structure exists
             # Support both flat layout (images/, sparse/) and colmap-prefix
             # layout (colmap/images/, colmap/sparse/) produced by AtlasMobile.
@@ -3277,6 +3399,20 @@ if __name__ == "__main__":
                     cwd=current_dir_path,
                     requires_gpu=True
                 )
+                # GENERATIVE_REFINE: repaint novel views with FLUX.2 [klein], add their
+                # geometry (MoGe-2) and refine the trained checkpoint with the same losses;
+                # writes ckpt_<step + 1>, which metrics and export pick up. Non-fatal.
+                if GENERATIVE_REFINE:
+                    pipeline.create_component(
+                        name="Generative-Refine",
+                        comp_type=ComponentType.TRAINING,
+                        comp_environ=ComponentEnvironment.EXECUTABLE,
+                        command="/opt/ml/code/training/run_generative_refine.sh",
+                        args=generative_refine_args(config, config['DATASET_PATH'], output_path, log),
+                        cwd=current_dir_path,
+                        requires_gpu=True
+                    )
+                    generative_refine_added = True
                 ckpt_dir = os.path.join(output_path, "ckpts")
                 eval_args = [
                     model,
@@ -3640,6 +3776,19 @@ if __name__ == "__main__":
                     cwd=current_dir_path,
                     requires_gpu=True
                 )
+                # GENERATIVE_REFINE (see the single-GPU gsplat-depth branch): refines the
+                # merged checkpoint of all ranks on the first GPU.
+                if GENERATIVE_REFINE:
+                    pipeline.create_component(
+                        name="Generative-Refine",
+                        comp_type=ComponentType.TRAINING,
+                        comp_environ=ComponentEnvironment.EXECUTABLE,
+                        command="/opt/ml/code/training/run_generative_refine.sh",
+                        args=generative_refine_args(config, config['DATASET_PATH'], output_path, log),
+                        cwd=current_dir_path,
+                        requires_gpu=True
+                    )
+                    generative_refine_added = True
                 # Create metrics component for multi-GPU gsplat after training
                 ckpt_dir = os.path.join(output_path, "ckpts")
                 eval_args = [
@@ -4139,6 +4288,33 @@ if __name__ == "__main__":
                 cwd=current_dir_path,
                 requires_gpu=False
             )
+    except Exception as e:
+        error_message = f"Issue uploading asset to S3: {e}"
+        pipeline.report_error(790, error_message)
+
+    ##################################
+    # POST-PROCESS COMPONENT:
+    # Upload the Generative-Refine contact sheet (render | uncertain part | FLUX.2 | after)
+    ##################################
+    try:
+        if generative_refine_added:
+            args = ["s3", "cp",
+                    os.path.join(output_path, "generative_refine", "contact_sheet.jpg"),
+                    f"{config['S3_OUTPUT']}/{config['UUID']}/"
+                    f"{str(os.path.splitext(config['FILENAME'])[0]).lower()}-generative.jpg"]
+            pipeline.create_component(
+                name="S3-Export-Generative",
+                comp_type=ComponentType.POST_PROCESSING,
+                comp_environ=ComponentEnvironment.EXECUTABLE,
+                command="aws",
+                args=args,
+                cwd=current_dir_path,
+                requires_gpu=False
+            )
+        elif GENERATIVE_REFINE:
+            log.info(f"GENERATIVE_REFINE is on, but this job trains no gsplat splat it can refine "
+                     f"(gsplat-depth, gsplat-depth-mcmc, multi-GPU gsplat): MODEL {config['MODEL']}, "
+                     f"multi-GPU {ENABLE_MULTI_GPU}, RUN_TRAIN {config['RUN_TRAIN']}")
     except Exception as e:
         error_message = f"Issue uploading asset to S3: {e}"
         pipeline.report_error(790, error_message)
@@ -6409,6 +6585,35 @@ if __name__ == "__main__":
                         pipeline.run_component(i)
                     except Exception as _video_err:
                         log.warning(f"Faster-GS video encoding failed, continuing without render.mp4: {_video_err}")
+                case "Generative-Refine":
+                    # FreeFix-style refinement with FLUX.2 [klein] + MoGe-2 (generative_refine.py).
+                    # Non-fatal: if it fails or refines nothing, metrics and export use the
+                    # trained checkpoint. It inherits GSPLAT_NORMALS / GSPLAT_SKY_MASKS from the
+                    # Train step, so the normal-prior and sky losses carry on.
+                    if LOCAL_DEBUG and config['RUN_RECON'] == "false" and config['RUN_TRAIN'] == "false":
+                        i += 1
+                        continue
+                    _prompt = str(config.get('GENERATIVE_PROMPT', '') or '')
+                    os.environ['GENERATIVE_PROMPT'] = " ".join(
+                        "".join(ch if ch.isprintable() else " " for ch in _prompt).split())[:500]
+                    cleanup_cuda_memory()
+                    _gen_t0 = time.time()
+                    try:
+                        pipeline.run_component(i)
+                    except Exception as _gen_err:
+                        log.warning(f"Generative-Refine failed (non-fatal), using the trained splat: {_gen_err}")
+                    cleanup_cuda_memory()
+                    _gen_report = os.path.join(output_path, "generative_refine", "report.json")
+                    try:
+                        with open(_gen_report, encoding="utf-8") as f:
+                            _gr = json.load(f)
+                        log.info(f"Generative-Refine {_gr.get('status')} in {(time.time() - _gen_t0) / 60:.1f} min: "
+                                 f"{_gr.get('n_refined', 0)} of {_gr.get('n_planned', 0)} planned views refined, "
+                                 f"{_gr.get('n_gaussians_before', 0):,} -> "
+                                 f"{_gr.get('n_gaussians_after', _gr.get('n_gaussians_before', 0)):,} Gaussians"
+                                 + (f"; {_gr['reason']}" if _gr.get('reason') else ""))
+                    except (OSError, ValueError) as _gen_err:
+                        log.warning(f"Generative-Refine: no report ({_gen_err})")
                 case "Nerfstudio-Metrics" | "3DGRUT-Metrics" | "GSplat-Metrics" | "FasterGS-Metrics":
                     # For GSplat-Metrics, force single GPU and find checkpoint files
                     if component.name == "GSplat-Metrics":
@@ -6497,10 +6702,11 @@ if __name__ == "__main__":
                                     metrics_data = json.load(f)
                                 results = metrics_data.get('results', {})
                                 log.info(f"Evaluation Metrics - PSNR: {results.get('psnr', 'N/A'):.4f}, SSIM: {results.get('ssim', 'N/A'):.4f}, LPIPS: {results.get('lpips', 'N/A'):.4f}")
-                case "S3-Export-Video" | "S3-Export-Spz" | "S3-Export-Usdz" | "S3-Export-Thumbnail" | "S3-Export-Ply" | "S3-Export-Sog":
+                case "S3-Export-Video" | "S3-Export-Spz" | "S3-Export-Usdz" | "S3-Export-Thumbnail" | "S3-Export-Ply" | "S3-Export-Sog" | "S3-Export-Generative":
                     # Skip S3 upload gracefully if the source file doesn't exist
-                    # (e.g. video/thumbnail skipped when dn-splatter sensor-depth mode runs)
-                    if component.name in ("S3-Export-Video", "S3-Export-Thumbnail"):
+                    # (e.g. video/thumbnail skipped when dn-splatter sensor-depth mode runs,
+                    # no Generative-Refine contact sheet when no view was refined)
+                    if component.name in ("S3-Export-Video", "S3-Export-Thumbnail", "S3-Export-Generative"):
                         _src = component.args[2] if len(component.args) > 2 else ""
                         if not os.path.exists(_src):
                             log.info(f"Skipping {component.name}: source file not found: {_src}")
@@ -6527,6 +6733,14 @@ if __name__ == "__main__":
                                 copy_to_local_output(orig_ply_path, config, f"{str(os.path.splitext(config['FILENAME'])[0]).lower()}.ply", log)
                         elif component.name == "S3-Export-Sog":
                             copy_to_local_output(sog_path, config, f"{str(os.path.splitext(config['FILENAME'])[0]).lower()}.sog", log)
+                        elif component.name == "S3-Export-Generative":
+                            copy_to_local_output(component.args[2], config,
+                                                 f"{str(os.path.splitext(config['FILENAME'])[0]).lower()}-generative.jpg", log)
+                    elif component.name == "S3-Export-Generative":
+                        try:  # a preview image: its upload doesn't fail the job
+                            pipeline.run_component(i)
+                        except Exception as _gen_upload_err:
+                            log.warning(f"Generative-Refine contact sheet upload failed (non-fatal): {_gen_upload_err}")
                     else:
                         pipeline.run_component(i)
                 case "S3-Export-Archive":

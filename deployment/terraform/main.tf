@@ -22,23 +22,23 @@ terraform {
   required_providers {
     aws = {
       source = "hashicorp/aws"
-      version = "~> 6.12.0"
+      version = "~> 6.75.0"
     }
     random = {
       source  = "hashicorp/random"
-      version = "~> 3.7.2"
+      version = "~> 3.9.1"
     }
     archive = {
       source  = "hashicorp/archive"
-      version = "~> 2.7.1"
+      version = "~> 2.8.1"
     }
     docker = {
       source  = "kreuzwerker/docker"
-      version = "~> 3.6.2"
+      version = "~> 4.7.0"
     }
     time = {
       source  = "hashicorp/time"
-      version = "~> 0.9"
+      version = "~> 0.14.2"
     }
   }
 }

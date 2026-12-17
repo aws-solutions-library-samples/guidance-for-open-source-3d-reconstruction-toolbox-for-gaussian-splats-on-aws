@@ -612,6 +612,8 @@ RUN git clone --recursive https://github.com/nv-tlabs/3dgrut.git \
     # 3DGRT/3DGUT compile their tracers at job start (threedgrut/utils/jit.py) with nvcc
     # -std=c++17. Their .cu files include torch/extension.h, which needs C++20 since
     # PyTorch 2.13 ("C++20 or later compatible compiler is required"), so build them as C++20.
+    # Under C++20, 3DGUT's gutRenderer.cu also needs -DFMT_USE_CONSTEXPR=1 for fmt; that flag
+    # is added to jit.py near the end of this file (see "lib3dgut_cc" below).
     && grep -qF '"-std=c++17",' threedgrut/utils/jit.py \
     && sed -i 's/"-std=c++17",/"-std=c++20",/' threedgrut/utils/jit.py \
     # The SelectiveAdam optimizer (lib_optimizers_cc, optimizer.type=selective_adam) is also
@@ -847,13 +849,82 @@ assert f('/tmp/no_exif.webp') is None and isinstance(e, float), e; \
 print('gsplat EXIF reader OK: WebP without EXIF -> None, JPEG with EXIF ->', round(e, 3), 'EV')" \
     && rm -f /tmp/no_exif.webp /tmp/exif.jpg
 
+# After the last evaluation, gsplat's render_traj makes the trajectory video (render.mp4 for
+# gsplat-depth and multi-GPU gsplat) from a spline fitted through the camera poses with
+# scipy's splprep. splprep rejects two consecutive poses that are the same ("ValueError:
+# Invalid inputs."), so a dataset with a repeated camera pose failed the training step after
+# the final checkpoint was written. Skip poses that repeat the previous one (or aren't finite)
+# before the fit, and render the captured camera path if the fit still fails. Poses without
+# repeats give the same path as before (checked below). Patched here rather than in
+# patch_gsplat.py so the change doesn't rebuild COLMAP.
+RUN printf '%s\n' '' '' \
+        '# Added by the toolbox Dockerfile: a repeated camera pose must not stop the video.' \
+        '_generate_interpolated_path_unguarded = generate_interpolated_path' \
+        '' '' \
+        'def generate_interpolated_path(poses, n_interp, spline_degree=5, smoothness=0.03, rot_weight=0.1):' \
+        '    poses = np.asarray(poses)' \
+        '    # The (position, lookat, up) points the spline is fitted to, as in poses_to_points' \
+        '    pts = np.concatenate([poses[:, :3, 3], poses[:, :3, 3] - rot_weight * poses[:, :3, 2],' \
+        '                          poses[:, :3, 3] + rot_weight * poses[:, :3, 1]], axis=1)' \
+        '    finite = np.flatnonzero(np.isfinite(pts).all(axis=1))' \
+        '    tol = 1e-9 * np.linalg.norm(np.diff(pts[finite], axis=0), axis=1).sum()' \
+        '    keep = []' \
+        '    for i in finite:' \
+        '        if not keep or np.linalg.norm(pts[i] - pts[keep[-1]]) > tol:' \
+        '            keep.append(i)' \
+        '    if len(keep) < len(poses):' \
+        '        print(f"Trajectory: skipped {len(poses) - len(keep)} of {len(poses)} camera poses that repeat the previous pose or are not finite")' \
+        '    poses = poses[np.asarray(keep, dtype=int)]' \
+        '    if len(poses) >= 2:' \
+        '        try:' \
+        '            return _generate_interpolated_path_unguarded(poses, n_interp, spline_degree, smoothness, rot_weight)' \
+        '        except (ValueError, TypeError) as e:' \
+        '            print(f"Trajectory: spline fit failed ({e}); rendering the captured camera path")' \
+        '    return poses[:, :3, :]' \
+        >> ${CODE_PATH}/gsplat/examples/datasets/traj.py \
+    && cd ${CODE_PATH}/gsplat/examples \
+    && python -c "import numpy as np; \
+from datasets.traj import generate_interpolated_path as g, _generate_interpolated_path_unguarded as g0, viewmatrix; \
+t = np.linspace(0, np.pi, 40); pos = np.stack([np.cos(t), np.sin(t), 0.1 * t], 1); \
+c2w = np.stack([np.vstack([viewmatrix(p, np.array([0.0, 0.0, 1.0]), p), [0, 0, 0, 1]]) for p in pos]); \
+ref = g0(c2w, 1); assert np.array_equal(g(c2w, 1), ref); \
+out = g(np.concatenate([c2w[:12], c2w[11:12], c2w[12:]]), 1); \
+assert out.shape == ref.shape and np.allclose(out, ref), out.shape; \
+one = g(np.repeat(c2w[:1], 12, 0), 1); assert one.shape == (1, 3, 4), one.shape; \
+print('gsplat trajectory OK: repeated pose skipped,', len(out), 'frames, same path as without it')"
+
+# lib3dgut_cc, 3DGUT's tracer, is compiled at job time by threedgrut/utils/jit.py, both for
+# 3DGUT training and for every USDZ export (ply_to_usd.py builds a 3DGUT model). Its
+# gutRenderer.cu includes tiny-cuda-nn's common_host.h, which uses fmt 9. Under jit.py's
+# nvcc -std=c++20 (3DGRUT step above), fmt 9 makes format strings consteval but, because
+# __NVCC__ is defined, leaves its own helpers non-constexpr. nvcc then rejected the
+# fmt::format call in common_host.h ("call to consteval function ... did not produce a valid
+# constant expression") and USDZ-Export failed. -DFMT_USE_CONSTEXPR=1 gives nvcc the fmt
+# settings g++ already uses. The nvcc compile of common_host.h below fails the build if the
+# flag stops working. Patched here rather than in the 3DGRUT step so the change doesn't
+# rebuild 3DGRUT, tiny-cuda-nn and the layers after them.
+RUN JIT_PY=${CODE_PATH}/3dgrut/threedgrut/utils/jit.py \
+    && TCNN=${CODE_PATH}/3dgrut/thirdparty/tiny-cuda-nn \
+    && grep -qF '"-std=c++20",' ${JIT_PY} \
+    && sed -i 's/"-std=c++20",/"-std=c++20", "-DFMT_USE_CONSTEXPR=1",/' ${JIT_PY} \
+    && grep -qF '"-std=c++20", "-DFMT_USE_CONSTEXPR=1",' ${JIT_PY} \
+    && printf '%s\n' '#include <tiny-cuda-nn/common_host.h>' \
+        'int tcnn_version_length() { return (int)tcnn::cuda_runtime_version_string().size(); }' \
+        > /tmp/tcnn_fmt_check.cu \
+    && /usr/local/cuda/bin/nvcc -std=c++20 -DFMT_USE_CONSTEXPR=1 -DTCNN_MIN_GPU_ARCH=70 \
+        --extended-lambda --expt-relaxed-constexpr -gencode=arch=compute_75,code=sm_75 \
+        -I${TCNN}/include -I${TCNN}/dependencies -I${TCNN}/dependencies/fmt/include \
+        -c /tmp/tcnn_fmt_check.cu -o /tmp/tcnn_fmt_check.o \
+    && rm -f /tmp/tcnn_fmt_check.cu /tmp/tcnn_fmt_check.o \
+    && echo "lib3dgut_cc fmt check OK: nvcc -std=c++20 compiles tiny-cuda-nn common_host.h"
+
 # Copy over application files
 RUN mkdir -p ${CODE_PATH}/reconstruction ${CODE_PATH}/training ${CODE_PATH}/spherical \
     ${CODE_PATH}/pre_processing/segmentation ${CODE_PATH}/pre_processing/video \
     ${CODE_PATH}/post_processing ${CODE_PATH}/sam
 # Copy application source — grouped to minimize layers
 # Cache-bust: increment when pipeline source files change
-ARG PIPELINE_CACHE_BUST=47
+ARG PIPELINE_CACHE_BUST=48
 COPY ./src/entrypoint.sh ./src/main.py ./src/config.json ./src/pipeline/pipeline.py ./src/pipeline/utils.py ./src/pipeline/image_formats.py ./src/pipeline/check_webp_support.sh ${CODE_PATH}/
 COPY ./src/pipeline/reconstruction/extract_poses_imgs.py \
      ./src/pipeline/reconstruction/process_pose_transforms.py \
@@ -866,6 +937,9 @@ COPY ./src/pipeline/training/colmap_to_nerfstudio_cam.py \
      ./src/pipeline/training/view_depth.py \
      ./src/pipeline/training/run_gsplat_trainer.sh \
      ./src/pipeline/training/run_faster_gs.py \
+     ./src/pipeline/training/generative_refine.py \
+     ./src/pipeline/training/generative_refine_flux.py \
+     ./src/pipeline/training/run_generative_refine.sh \
      ${CODE_PATH}/training/
 COPY ./src/pipeline/reconstruction/spherical/panorama_sfm.py ${CODE_PATH}/spherical/
 COPY ./src/pipeline/pre_processing/segmentation/remove_object_using_mask.py \
@@ -888,6 +962,7 @@ COPY ./src/pipeline/pre_processing/autoscale_dataset.py \
      ./src/pipeline/pre_processing/normalize_dataset.py \
      ./src/pipeline/pre_processing/calibrate_rig.py \
      ./src/pipeline/pre_processing/bundle_adjust_model.py \
+     ./src/pipeline/pre_processing/merge_sessions.py \
      ./src/pipeline/pre_processing/fuse_depth_points.py \
      ./src/pipeline/pre_processing/normal_priors.py \
      ./src/pipeline/pre_processing/mono_normals.py \
@@ -913,6 +988,7 @@ COPY ./src/pipeline/post_processing/rotate_splat.py \
      ./src/pipeline/post_processing/create_collision_mesh.py \
      ./src/pipeline/post_processing/generate_collision.py \
      ./src/pipeline/post_processing/generate_lod.py \
+     ./src/pipeline/post_processing/assemble_site.py \
      ./src/pipeline/post_processing/extract_mesh.py \
      ./src/pipeline/post_processing/extract_mesh_gs.py \
      ./src/pipeline/post_processing/mesh_extraction_cameras.py \
@@ -927,8 +1003,20 @@ COPY ./src/pipeline/post_processing/rotate_splat.py \
      ./src/pipeline/post_processing/mesh_extraction_utils.py \
      ./src/pipeline/post_processing/splat_transform_safe_exit.mjs \
      ${CODE_PATH}/post_processing/
-RUN sed -i 's/\r$//' ${CODE_PATH}/check_webp_support.sh \
-    && chmod +x ${CODE_PATH}/entrypoint.sh ${CODE_PATH}/training/run_gsplat_trainer.sh ${CODE_PATH}/check_webp_support.sh
+RUN sed -i 's/\r$//' ${CODE_PATH}/check_webp_support.sh ${CODE_PATH}/training/run_generative_refine.sh \
+    && chmod +x ${CODE_PATH}/entrypoint.sh ${CODE_PATH}/training/run_gsplat_trainer.sh ${CODE_PATH}/check_webp_support.sh \
+       ${CODE_PATH}/training/run_generative_refine.sh
+
+# GENERATIVE_REFINE (training/generative_refine.py) repaints novel views with FLUX.2 [klein]
+# 4B Base (Black Forest Labs; weights and its Qwen3 text encoder Apache-2.0, about 16 GB,
+# revision pinned in generative_refine_flux.py, downloaded from Hugging Face at run time).
+# It needs diffusers' Flux2KleinPipeline (diffusers >= 0.37), which the unpinned diffusers
+# install above provides; checked here, on the final NumPy 1.x stack, with the gsplat
+# pycolmap path the step runs with. Here rather than next to that install, so a change
+# only rebuilds the application layers.
+RUN PYTHONPATH=/opt/gsplat_pycolmap:${PYTHONPATH} python -c "import diffusers, transformers; \
+from diffusers import Flux2KleinPipeline; \
+print('Flux2KleinPipeline OK: diffusers', diffusers.__version__, 'transformers', transformers.__version__)"
 
 # splat-transform calls process.exit() with its WebGPU device still alive, and Dawn
 # intermittently segfaults (exit 139) tearing it down after the output is written.

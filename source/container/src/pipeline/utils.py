@@ -512,7 +512,9 @@ def load_config(config_names: list, config_values: list)->dict:
     # Handles both SageMaker and AWS Batch environments
     """
     # Keys that should not be converted to lowercase
-    preserve_case_keys = {'DATASET_PATH', 'CODE_PATH', 'UUID', 'S3_INPUT', 'S3_OUTPUT', 'FILENAME', 'OBJECT_REMOVAL_OBJECTS', 'INSTANCE_TYPE', 'TASK_TOKEN'}
+    preserve_case_keys = {'DATASET_PATH', 'CODE_PATH', 'UUID', 'S3_INPUT', 'S3_OUTPUT', 'FILENAME', 'OBJECT_REMOVAL_OBJECTS', 'INSTANCE_TYPE', 'TASK_TOKEN',
+                          # Hugging Face model ids/revisions and the prompt are case-sensitive
+                          'GENERATIVE_PROMPT', 'GENERATIVE_MODEL', 'GENERATIVE_MODEL_REVISION', 'GENERATIVE_EXTRA_ARGS'}
     
     # Detect environment and set appropriate paths
     is_batch = 'AWS_BATCH_JOB_ID' in os.environ

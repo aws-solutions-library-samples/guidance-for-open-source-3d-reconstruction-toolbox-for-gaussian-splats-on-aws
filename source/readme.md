@@ -46,7 +46,10 @@ The job metadata JSON file must follow this structure:
         "model": "splatfacto",
         "3dIsp": "none",
         "preserveSceneScale": false,
-        "enableDepthLoss": false
+        "enableDepthLoss": false,
+        "generativeRefine": false,
+        "generativePrompt": "",
+        "generativeMaxViews": "24"
     },
     "postProcessing": {
         "cropOutputBounds": false,

@@ -112,7 +112,12 @@ file_contents = {
         "enableDepthLoss": "false",
         "enableAbsGrad": "false",
         "enhanceDepth": "false",
-        "refinePoses": "false"
+        "refinePoses": "false",
+        # FreeFix-style refinement with FLUX.2 [klein] 4B Base + MoGe-2 after training
+        # (gsplat-depth, gsplat-depth-mcmc, multi-GPU gsplat); see readme.md
+        "generativeRefine": "false",
+        "generativePrompt": "",
+        "generativeMaxViews": "24"
     },
     "postProcessing": {
         "cropOutputBounds": "false",

@@ -239,6 +239,21 @@ def lambda_handler(event, context):
     adaptive_frame_density = str(_video.get("adaptiveFrameDensity", "auto")).lower()
     if adaptive_frame_density not in ("auto", "low", "medium", "high"):
         adaptive_frame_density = "auto"
+    # FreeFix-style generative refinement of gsplat splats (optional): FLUX.2 [klein]
+    # repaints novel views, which refine the splat. The prompt is free text: control
+    # characters are dropped and the length capped (SageMaker env values are <= 512 chars).
+    generative_refine = str(_training.get("generativeRefine", "false")).lower()
+    if generative_refine not in ("true", "false"):
+        generative_refine = "false"
+    generative_prompt = " ".join("".join(
+        c if c.isprintable() else " " for c in str(_training.get("generativePrompt", "") or "")).split())[:300]
+    try:
+        generative_max_views = str(min(100, max(1, int(float(_training.get("generativeMaxViews", 24))))))
+    except (TypeError, ValueError):
+        generative_max_views = "24"
+    _gen_types = [t for t in re.split(r"[,\s]+", str(_training.get("generativeViewTypes", "dolly,extend")).lower()) if t]
+    generative_view_types = ",".join(dict.fromkeys(
+        t for t in _gen_types if t in ("dolly", "extend", "orbit", "crane"))) or "dolly,extend"
 
     if 'status_code' not in json_content:
         # Get the payload from the event
@@ -360,7 +375,11 @@ def lambda_handler(event, context):
                     "collisionSeedPos": str(json_content["postProcessing"].get("collisionSeedPos", "0,0,0")),
                     "generateLod": str(json_content["postProcessing"].get("generateLod", "false")),
                     "generateMesh": generate_mesh,
-                    "archiveMode": archive_mode
+                    "archiveMode": archive_mode,
+                    "generativeRefine": generative_refine,
+                    "generativePrompt": generative_prompt,
+                    "generativeMaxViews": generative_max_views,
+                    "generativeViewTypes": generative_view_types
                 }
 
                 try:
@@ -440,6 +459,10 @@ def lambda_handler(event, context):
                     "REMOVE_SKY": remove_sky,
                     "ADAPTIVE_FRAME_EXTRACTION": adaptive_frame_extraction,
                     "ADAPTIVE_FRAME_DENSITY": adaptive_frame_density,
+                    "GENERATIVE_REFINE": generative_refine,
+                    "GENERATIVE_PROMPT": generative_prompt,
+                    "GENERATIVE_MAX_VIEWS": generative_max_views,
+                    "GENERATIVE_VIEW_TYPES": generative_view_types,
                     "CROP_OUTPUT_BOUNDS": str(json_content["postProcessing"]["cropOutputBounds"]).lower(),
                     "CROP_MODE": str(json_content["postProcessing"]["cropMode"]),
                     "CLEAN_SPLAT": str(json_content["postProcessing"].get("cleanSplat", "false")).lower(),

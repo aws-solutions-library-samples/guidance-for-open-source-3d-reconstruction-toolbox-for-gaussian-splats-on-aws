@@ -50,7 +50,7 @@ class SharedState:
     def __init__(self):
         # !!! vvv COMPLETE BELOW vvv !!!
         self.aws_region = "us-east-1"
-        self.stack_unique_id = ""
+        self.stack_unique_id = "y21dd8zs"
         # !!! ^^^ COMPLETE ABOVE ^^^ !!!
         self.stack_unique_id = os.environ.get('STACK_UNIQUE_ID', self.stack_unique_id)
         self.s3_bucket = f"3dgs-bucket-{self.stack_unique_id}"
@@ -107,6 +107,9 @@ class SharedState:
         self.enable_absgrad = "false"
         self.enhance_depth = "false"
         self.refine_poses = "false"
+        self.generative_refine = "false"
+        self.generative_prompt = ""
+        self.generative_max_views = 24
         self.calibrate_rig = "false"
         self.bundle_adjust_colmap_model = "false"
         self.remove_lens_flare = "false"
@@ -414,7 +417,10 @@ def preview_json(s3_bucket_name, s3_input_prefix, s3_output_prefix, video_file,
             "3dIsp": shared_state.isp_3d,
             "enableAbsGrad": enable_absgrad == "true",
             "enhanceDepth": enhance_depth == "true",
-            "refinePoses": refine_poses == "true"
+            "refinePoses": refine_poses == "true",
+            "generativeRefine": shared_state.generative_refine == "true",
+            "generativePrompt": str(shared_state.generative_prompt or ""),
+            "generativeMaxViews": str(int(float(shared_state.generative_max_views or 24)))
         },
         "postProcessing": {
             "cropOutputBounds": crop_output_bounds == "true" if isinstance(crop_output_bounds, str) else crop_output_bounds,
@@ -574,7 +580,10 @@ def create_upload_aws_tab():
                                 "3dIsp": shared_state.isp_3d,
                                 "enableAbsGrad": shared_state.enable_absgrad == "true",
                                 "enhanceDepth": shared_state.enhance_depth == "true",
-                                "refinePoses": shared_state.refine_poses == "true"
+                                "refinePoses": shared_state.refine_poses == "true",
+                                "generativeRefine": shared_state.generative_refine == "true",
+                                "generativePrompt": str(shared_state.generative_prompt or ""),
+                                "generativeMaxViews": str(int(float(shared_state.generative_max_views or 24)))
                             },
                             "postProcessing": {
                                 "cropOutputBounds": shared_state.crop_output_bounds == "true",
@@ -1039,6 +1048,26 @@ def create_advanced_settings_tab():
                     value="false",
                     info="Jointly optimize a per-image pose correction during training to absorb small pose errors (e.g. LiDAR/ARKit odometry). Applies to splatfacto, gsplat, and dn-splatter/ags-mesh (initial training, not resume)."
                 )
+                generative_refine = gr.Radio(
+                    label="Generative Refinement (FLUX.2 klein)",
+                    choices=["true", "false"],
+                    value="false",
+                    info="After training, render views just outside the capture (backing away, past its ends), repaint their blurry and empty parts with FLUX.2 [klein] 4B Base (Apache-2.0) guided by the nearest photos, add their geometry with MoGe-2 and refine the splat (FreeFix method). Keeps the depth, normal-prior and sky losses. Applies to gsplat-depth, gsplat-depth-mcmc and multi-GPU gsplat. Adds about 20-60 min and a 17 GB model download."
+                )
+                generative_prompt = gr.Textbox(
+                    label="Generative Refinement Prompt (optional)",
+                    value="",
+                    max_lines=2,
+                    info="Describe the scene, e.g. 'a brick-paved courtyard with planters'. Empty = a generic prompt; the reference photos carry the look. Up to 300 characters."
+                )
+                generative_max_views = gr.Number(
+                    label="Generative Refinement Views",
+                    value=24,
+                    minimum=1,
+                    maximum=100,
+                    precision=0,
+                    info="Most novel views to repaint (each about 1-2 min on a 24 GB GPU)."
+                )
         with gr.Row():
             with gr.Column():
                 gr.Markdown("### Post Processing")
@@ -1169,7 +1198,9 @@ def create_advanced_settings_tab():
                      shared_state.refine_poses, shared_state.calibrate_rig,
                      shared_state.bundle_adjust_colmap_model,
                      shared_state.remove_lens_flare, shared_state.remove_sky,
-                     shared_state.adaptive_frame_extraction, shared_state.adaptive_frame_density) = args
+                     shared_state.adaptive_frame_extraction, shared_state.adaptive_frame_density,
+                     shared_state.generative_refine, shared_state.generative_prompt,
+                     shared_state.generative_max_views) = args
                     return "Advanced settings updated"
 
                 # Get all advanced settings components after they're defined
@@ -1192,7 +1223,8 @@ def create_advanced_settings_tab():
                     refine_poses, calibrate_rig,
                     bundle_adjust_colmap_model,
                     remove_lens_flare, remove_sky,
-                    adaptive_frame_extraction, adaptive_frame_density
+                    adaptive_frame_extraction, adaptive_frame_density,
+                    generative_refine, generative_prompt, generative_max_views
                 ]
                 
                 def save_configuration(config_name, *settings):
@@ -1260,7 +1292,10 @@ def create_advanced_settings_tab():
                         'remove_lens_flare': settings[57],
                         'remove_sky': settings[58],
                         'adaptive_frame_extraction': settings[59],
-                        'adaptive_frame_density': settings[60]
+                        'adaptive_frame_density': settings[60],
+                        'generative_refine': settings[61],
+                        'generative_prompt': settings[62],
+                        'generative_max_views': settings[63]
                     }
                     
                     configs_dir = os.path.join(os.path.dirname(__file__), "configs")
@@ -1355,6 +1390,9 @@ def create_advanced_settings_tab():
                         shared_state.remove_sky = config_data.get('remove_sky', 'false')
                         shared_state.adaptive_frame_extraction = config_data.get('adaptive_frame_extraction', 'false')
                         shared_state.adaptive_frame_density = config_data.get('adaptive_frame_density', 'auto')
+                        shared_state.generative_refine = config_data.get('generative_refine', 'false')
+                        shared_state.generative_prompt = config_data.get('generative_prompt', '')
+                        shared_state.generative_max_views = config_data.get('generative_max_views', 24)
                         
                         return [
                             f"Configuration '{config_name}' loaded successfully",
@@ -1418,7 +1456,10 @@ def create_advanced_settings_tab():
                             config_data.get('remove_lens_flare', 'false'),
                             config_data.get('remove_sky', 'false'),
                             config_data.get('adaptive_frame_extraction', 'false'),
-                            config_data.get('adaptive_frame_density', 'auto')
+                            config_data.get('adaptive_frame_density', 'auto'),
+                            config_data.get('generative_refine', 'false'),
+                            config_data.get('generative_prompt', ''),
+                            config_data.get('generative_max_views', 24)
                         ]
                     except Exception as e:
                         return [f"Error loading configuration: {str(e)}"] + [gr.update() for _ in advanced_components]
@@ -4698,7 +4739,7 @@ if __name__ == "__main__":
     assets_dir = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "assets", "images"))
     temp_3d_cache = os.path.join(tempfile.gettempdir(), "gradio_3d_cache")
     os.makedirs(temp_3d_cache, exist_ok=True)
-    iface.launch(server_name=server_name, server_port=7861, share=False, allowed_paths=[favorites_dir, temp_3d_cache, assets_dir],
+    iface.launch(server_name=server_name, server_port=7862, share=False, allowed_paths=[favorites_dir, temp_3d_cache, assets_dir],
                  js=playcanvas_js, theme=gr.themes.Ocean(), css=_css,
                  head="""<script src="https://code.playcanvas.com/playcanvas-2.17.0.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
