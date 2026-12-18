@@ -38,11 +38,44 @@ quality. Assembly keeps, for every point in space, the Gaussians of the area tha
    the surface the view measured (where the depth map has no value, only within 3.5 m). w is the
    share of the cameras within 1 m that belong to the view's own area: a session that starts in
    the neighbouring area to capture the overlap has its first views among that area's cameras,
-   and without w it took over part of that area. The area with the highest score owns the
-   Gaussian. One no area sees (outside the windows,
-   far floaters) stays with its own area. Ownership is decided in 3D, so areas on different levels
-   never take each other's Gaussians where they overlap in plan.
-3. Color: each area is captured with its own exposure and white balance (and its light at the
+   and without w it took over part of that area. The frames a session took at its start or end
+   in a neighbour's space (to capture the overlap) score only where they saw a surface that the
+   other areas' own frames measured in the same place, from under 0.6 of the distance of the
+   closest of those frames (e.g. the floor under where the session started, which the
+   neighbour's frames saw only at a grazing angle from across the room); elsewhere they score
+   nothing, and the Gaussians only they saw are left out: see visitor_frames. Without this the
+   bathroom splat's pieces of the lab and of the hallway beyond it showed up over the lab's own
+   surfaces (on a real site, the first 31 and last 18 of 176 frames; 13% of the session's LiDAR
+   points were seen only from them); without the exception the lab's own, blurrier floor
+   replaced the bathroom's sharp one under where the session started.
+   The area with the highest score owns the
+   Gaussian. One no area sees (outside the windows, far floaters) stays with its own area.
+   Ownership is decided in 3D, so areas on different levels never take each other's Gaussians
+   where they overlap in plan.
+3. Tightening (default; --no-tighten keeps them): removes from each area what shows up as overlap
+   from the neighbour's side, using what the neighbours' views measured (reliable LiDAR depth
+   within 3.5 m), each in at least 2 of their views and half of those that measured the place:
+   Gaussians that would cover a surface the neighbour itself shows (3% + 5 cm in front of it, as
+   its views saw it), i.e. this splat's version of a wall, door or object in front of where the
+   neighbour has it, or an object moved between the captures; Gaussians in space a neighbour's
+   views saw through (10% + 10 cm in front of any surface) where the area's own LiDAR measured no
+   surface, e.g. the loose Gaussians a splat fills a doorway view with; large Gaussians (5 cm
+   standard deviation and up) whose footprint (2 standard deviations along their two longest
+   axes) lies over cells only a neighbour keeps Gaussians in; the few an area keeps in a 10 cm
+   cell where a neighbour keeps 75% or more; Gaussians no area sees inside a neighbour's part;
+   and, anywhere, needles: the long thin Gaussians a splat grows where its capture saw only from
+   far or through a doorway (a hallway, a closet), streaks from anywhere else (the rule of
+   CLEAN_SPLAT's remove_needle_gaussians.py: longest axis over 8 times the middle one and over
+   3.4 times the splat's median longest axis). With stand-in splats on a real two-room site this removed 76 to 87% of the floaters the
+   neighbour's views measured, 74 to 82% of the large Gaussians lying over the neighbour's
+   surfaces and 0.2 to 0.8% of the LiDAR points (some of them LiDAR noise). Where the area that
+   owns a place by score also owns the surfaces behind it, its version stays, also if a neighbour
+   has another one there: assembly cannot tell which capture is right.
+4. Blending (--blend, default 0.3 m; 0 is a hard cut): keeps an area's Gaussians past the seam,
+   within that width of its own part and where its views still score at least 35% (so not what
+   it saw of the neighbour through a wall or doorway), with their opacity fading out over the
+   width. The owner stays fully opaque, so the surface stays covered while the two cross-fade.
+5. Color: each area is captured with its own exposure and white balance (and its light at the
    time), so two splats show the same surface in different colors, and where one area owns part
    of the other (what its session saw best, e.g. the floor outside a door) that shows as a patch
    of the wrong color. Where two areas' views both see a surface, the colors of the two splats'
@@ -54,11 +87,11 @@ quality. Assembly keeps, for every point in space, the Gaussians of the area tha
    smoothed over 0.5 m across and 0.15 m up and down (a floor and the walls above it can differ,
    e.g. a glossy floor seen from far and from above). Where both areas saw a surface but one
    keeps all of it, it keeps its color. The DC term and the higher SH bands are scaled alike.
-4. Output: <area>.ply with the Gaussians each area owns, site.ply with all of them (areas with
+6. Output: <area>.ply with the Gaussians each area keeps, site.ply with all of them (areas with
    fewer SH bands are padded with zeros), and site_level<k>.ply per level when the site has more
    than one, so one level can be viewed without the others in the way. assembly.json has the
-   counts and the color corrections. Apart from their color, Gaussians are copied unchanged
-   (nothing is filtered or cleaned).
+   counts and the color corrections. Gaussians are copied unchanged apart from their color and,
+   where they cross-fade, their opacity.
 """
 
 import argparse
@@ -91,6 +124,21 @@ COLOR_GRID = 0.10        # m, cells of the local correction near a seam
 COLOR_SIGMA = 0.5        # m, smoothing of the local correction across (site frame x and z)
 COLOR_SIGMA_UP = 0.15    # m, and up and down (y), so a floor and the walls above it get their own
 COLOR_PRIOR_CELLS = 10   # compared cells near a point for half of the local correction there
+CARVE_MAX_DEPTH = 3.5    # m, ARKit depth farther away is too unreliable to call a place empty
+EMPTY_VIEWS = 2          # a neighbour's views that saw through a Gaussian's place, to remove it ...
+EMPTY_SHARE = 0.5        # ... being at least this share of that neighbour's views that measured it
+TERRITORY_CELL = 0.10    # m, cells of the map of which area keeps the Gaussians where
+REACH_SIGMA = 2.0        # a Gaussian's extent: this many standard deviations along its longest axes
+REACH_MIN = 0.05         # m, the standard deviation from which a Gaussian is checked for reaching across
+VISITOR_RUN = 10         # frames in a row in no neighbour's space: where a session's own part begins and ends
+VISITOR_RADIUS = 1.5     # m: a frame in a neighbour's measured empty space this close to its cameras is in its space
+VISITOR_CLOSER = 0.6     # those frames count where they saw a place from under this share of the distance of any
+#                          other area's own frames (2.8 times the detail per view); elsewhere they own nothing
+MINORITY_SHARE = 0.25    # an area's Gaussians in a cell where it keeps less than this share go
+NEEDLE_RATIO = 8.0       # needles, as CLEAN_SPLAT's remove_needle_gaussians.py: longest axis over this
+NEEDLE_LENGTH = 3.4      # times the middle one, and over this many times the splat's median longest axis
+BLEND_WIDTH = 0.3        # m, default --blend: past the seam, an area's Gaussians fade out over this
+BLEND_MIN_SHARE = 0.35   # ... where its views score at least this share (not through a wall or doorway)
 COLOR_SEAM_FULL = 0.3    # m from a seam (where the kept Gaussians of two areas meet): full local correction
 COLOR_SEAM_FADE = 1.5    # m from a seam: none
 COLOR_MAX_LOCAL = 0.4    # largest local correction (log gain: x1.5 or x0.67)
@@ -257,21 +305,30 @@ def own_area_weights(areas, radius=OWN_AREA_RADIUS):
     return out
 
 
-def view_scores(area, centres, rng, weights=None):
+def view_scores(area, centres, rng, weights=None, evidence=False, ids=None, nearest=False):
     """Ownership score of `centres` (site frame) for one area: sum of weight/z^2 over the area's
     views that see them (weight: own_area_weights, 1 without). Up to MAX_VIEWS views are scored
     and the sum is scaled to all of the area's views, so an area with more views does not count
     for less (unscaled, an area with 366 views lost 8.6% of its floor to a neighbour with 176
-    views, against 6.2% when all views are scored)."""
+    views, against 6.2% when all views are scored). With evidence, also per centre the number of
+    those views that measured its place with reliable depth (no depth edge, within
+    CARVE_MAX_DEPTH): in front of or on the surface they measured ("measured"), clearly in front
+    of it, i.e. in space the view saw through ("empty"), and on it ("on surface"). ids: the views to
+    score from (default all of the area's), of which up to MAX_VIEWS are used. With nearest, the
+    distance of the closest of those views that see each centre is returned last (inf: none)."""
     score = np.zeros(len(centres), np.float32)
-    ids = ms.spread(area.reg_ids, MAX_VIEWS)
+    closest = np.full(len(centres), np.inf, np.float32) if nearest else None
+    if evidence:
+        measured, empty, on_surface = (np.zeros(len(centres), np.uint16) for _ in range(3))
+    population = list(area.reg_ids if ids is None else ids)
+    ids = ms.spread(population, MAX_VIEWS)
     for iid in ids:
         w = 1.0 if weights is None else weights.get(iid, 1.0)
-        if w <= 0.02:
+        if w <= 0.02 and not evidence:
             continue
         img = area.rec.images[iid]
         cam = img.camera
-        d, _ = area.depth(iid)
+        d, ok = area.depth(iid)
         P = ms.cam_from_world(img)
         Xc = centres @ np.asarray(P.rotation.matrix(), np.float32).T + np.asarray(P.translation, np.float32)
         sel = np.nonzero((Xc[:, 2] > 0.2) & (Xc[:, 2] < VISIBLE_MAX_DEPTH))[0]
@@ -290,8 +347,68 @@ def view_scores(area, centres, rng, weights=None):
         # showed through them.
         dm = d[i, j]
         seen = np.where(dm > 0.2, z <= dm * 1.03 + 0.05, z < NO_DEPTH_MAX)
-        score[sel[seen]] += w / np.maximum(z[seen], 0.2) ** 2  # sel is unique within a view
-    return score * np.float32(len(area.reg_ids) / max(len(ids), 1))
+        if w > 0.02:
+            score[sel[seen]] += w / np.maximum(z[seen], 0.2) ** 2  # sel is unique within a view
+            if nearest:
+                s = sel[seen]
+                closest[s] = np.minimum(closest[s], np.linalg.norm(Xc[s], axis=1))
+        if evidence:
+            rel = ok[i, j] & (dm < CARVE_MAX_DEPTH)
+            measured[sel[rel & seen]] += 1
+            empty[sel[rel & (z < 0.9 * dm - 0.10)]] += 1
+            on_surface[sel[rel & (np.abs(z - dm) <= 0.03 * dm + 0.03)]] += 1
+    score *= np.float32(len(population) / max(len(ids), 1))
+    out = (score, measured, empty, on_surface) if evidence else (score,)
+    if nearest:
+        out += (closest,)
+    return out if len(out) > 1 else score
+
+
+def camera_centres(area, ids):
+    out = []
+    for iid in ids:
+        P = ms.cam_from_world(area.rec.images[iid])
+        out.append(-np.asarray(P.rotation.matrix()).T @ np.asarray(P.translation))
+    return np.array(out, np.float32).reshape(-1, 3)
+
+
+def visitor_frames(areas, weights, names):
+    """({area: set of image ids}, {area: (frames at the start, frames at the end)}) of the frames its
+    session took in a neighbouring area: those before
+    its first and after its last VISITOR_RUN frames in a row (capture order, by image name) taken
+    in no neighbour's space. A frame is in a neighbour's space when it is among the neighbour's
+    cameras (own-area weight < 0.5) or the neighbour's LiDAR saw through the place it was taken
+    (empty space in at least EMPTY_VIEWS of its views) within VISITOR_RADIUS of its cameras. A
+    session that starts or ends in the next area to capture the overlap has these frames at its
+    ends: they place it in the site (merge_sessions.py registered it with them) but own nothing,
+    and what only they saw is not part of the area. Frames in a neighbour's space in the middle of
+    a session (walking past a doorway) stay its own."""
+    from scipy.spatial import cKDTree
+    cams = {m: camera_centres(areas[m], areas[m].reg_ids) for m in areas}
+    views = {m: surface_views(areas[m]) for m in areas}
+    out, ends = {}, {}
+    for n in names:
+        ids = list(areas[n].reg_ids)
+        out[n], ends[n] = set(), (0, 0)
+        if len(ids) < 2 * VISITOR_RUN:
+            continue
+        flag = np.array([weights.get(n, {}).get(i, 1.0) < 0.5 for i in ids])
+        for m in areas:
+            if m == n or not len(cams[m]):
+                continue
+            empty = neighbour_evidence(areas[m], cams[n], views[m])[1]
+            near = np.isfinite(cKDTree(cams[m]).query(cams[n], distance_upper_bound=VISITOR_RADIUS)[0])
+            flag |= (empty >= EMPTY_VIEWS) & near
+        order = np.argsort([areas[n].rec.images[i].name for i in ids], kind="stable")
+        inside = (~flag[order]).astype(int)
+        runs = np.nonzero(np.convolve(inside, np.ones(VISITOR_RUN, int), "valid") == VISITOR_RUN)[0]
+        if not len(runs):
+            continue  # never VISITOR_RUN frames in a row in its own space: cannot tell, so all are its own
+        home = np.zeros(len(ids), bool)
+        home[runs[0]:runs[-1] + VISITOR_RUN] = True
+        out[n] = {ids[k] for k, h in zip(order, home) if not h}
+        ends[n] = (int(runs[0]), int(len(ids) - runs[-1] - VISITOR_RUN))
+    return out, ends
 
 
 def dc_color(arr):
@@ -500,9 +617,214 @@ def match_colors(samples, kept, kept_xyz, mode):
     return report
 
 
-def assemble(site_dir, splats, out_dir, seed=0, color_match="local"):
+def territory(centres_by_area):
+    """Map of which area keeps Gaussians where: (sorted TERRITORY_CELL keys, Gaussians per cell and
+    area)."""
+    keys = [cell_keys(c.astype(np.float64), TERRITORY_CELL) for c in centres_by_area]
+    who = np.concatenate([np.full(len(k), i, np.int64) for i, k in enumerate(keys)])
+    uk, inv = np.unique(np.concatenate(keys), return_inverse=True)
+    k = len(centres_by_area)
+    counts = np.bincount(inv.ravel() * k + who, minlength=len(uk) * k).reshape(len(uk), k)
+    return uk, counts
+
+
+def others_only(terr, xyz, i):
+    """True where a point is in a cell in which other areas keep Gaussians and area i keeps none."""
+    uk, counts = terr
+    keys = cell_keys(np.asarray(xyz, np.float64), TERRITORY_CELL)
+    pos = np.minimum(np.searchsorted(uk, keys), len(uk) - 1)
+    return (uk[pos] == keys) & (counts[pos, i] == 0)
+
+
+def reaches_across(arr, A, centres, sel, terr, i):
+    """For the Gaussians sel that are large (REACH_MIN): True where REACH_SIGMA standard deviations
+    along one of their two longest axes ends in a cell only other areas keep Gaussians in, i.e.
+    the Gaussian lies over a neighbour's surfaces past the seam."""
+    out = np.zeros(len(sel), bool)
+    if not all(f in arr.dtype.names for f in ("rot_0", "rot_1", "rot_2", "rot_3", "scale_0", "scale_1", "scale_2")):
+        return out
+    s = np.exp(np.stack([arr[f"scale_{k}"][sel] for k in range(3)], 1).astype(np.float64))
+    big = np.nonzero(s.max(1) >= REACH_MIN)[0]
+    if not len(big):
+        return out
+    s = s[big]
+    q = np.stack([arr[f"rot_{k}"][sel[big]] for k in range(4)], 1).astype(np.float64)  # w, x, y, z
+    q /= np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+    w, x, y, z = q.T
+    R = np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                  2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                  2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], 1).reshape(-1, 3, 3)
+    order = np.argsort(-s, 1)[:, :2]
+    rows = np.arange(len(big))
+    # the two longest axes, REACH_SIGMA standard deviations long, in the site frame
+    u, v = ((R[rows, :, order[:, k]] * (REACH_SIGMA * s[rows, order[:, k]])[:, None]) @ A for k in range(2))
+    c = centres[sel[big]].astype(np.float64)
+    hit = np.zeros(len(big), bool)
+    # points on and inside the edge of the footprint: ends of both axes, half way, and the diagonals
+    for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1), (0.5, 0), (-0.5, 0), (0, 0.5), (0, -0.5),
+                 (0.7, 0.7), (0.7, -0.7), (-0.7, 0.7), (-0.7, -0.7)):
+        hit |= others_only(terr, c + a * u + b * v, i)
+    out[big] = hit
+    return out
+
+
+def surface_views(area, terr=None, i=None, ids=None):
+    """For up to MAX_VIEWS of the area's views (ids, default all): (depth map, reliable pixels (no
+    depth edge, within CARVE_MAX_DEPTH), pixels whose measured surface is in a cell where area i
+    keeps the most Gaussians, i.e. what the area itself shows there; none without terr)."""
+    uk, counts = terr if terr is not None else (np.zeros(0, np.int64), None)
+    out = {}
+    for iid in ms.spread(list(area.reg_ids if ids is None else ids), MAX_VIEWS):
+        img = area.rec.images[iid]
+        cam = img.camera
+        d, ok = area.depth(iid)
+        rel = ok & (d < CARVE_MAX_DEPTH)
+        own = np.zeros(d.shape, bool)
+        ii, jj = np.nonzero(rel)
+        if len(ii) and len(uk):
+            dh, dw = d.shape
+            xy = np.stack([(jj + 0.5) * cam.width / dw, (ii + 0.5) * cam.height / dh], 1)
+            nrm = np.asarray(cam.cam_from_img(xy.astype(np.float64)), float).reshape(-1, 2)
+            z = d[ii, jj].astype(np.float64)
+            P = ms.cam_from_world(img)
+            X = (np.c_[nrm * z[:, None], z] - np.asarray(P.translation)) @ np.asarray(P.rotation.matrix())
+            keys = cell_keys(X, TERRITORY_CELL)
+            pos = np.minimum(np.searchsorted(uk, keys), len(uk) - 1)
+            c = counts[pos]
+            mine = (uk[pos] == keys) & (c[:, i] > 0) & (2 * c[:, i] >= c.sum(1))
+            own[ii[mine], jj[mine]] = True
+        out[iid] = (d, rel, own)
+    return out
+
+
+def neighbour_evidence(area, centres, views):
+    """What a neighbouring area's views (surface_views) measured at the centres (site frame): per
+    centre, the views that measured its place (reliable depth, not behind the surface), that saw
+    through it (10% + 10 cm in front of the surface: empty space), and that saw through it to a
+    surface the neighbour itself shows (3% + 5 cm in front of it: from there, it would cover that
+    surface)."""
+    measured, empty, covers = (np.zeros(len(centres), np.uint16) for _ in range(3))
+    for iid, (d, rel, own) in views.items():
+        img = area.rec.images[iid]
+        cam = img.camera
+        P = ms.cam_from_world(img)
+        Xc = centres @ np.asarray(P.rotation.matrix(), np.float32).T + np.asarray(P.translation, np.float32)
+        sel = np.nonzero((Xc[:, 2] > 0.2) & (Xc[:, 2] < CARVE_MAX_DEPTH * 1.05 + 0.05))[0]
+        if not len(sel):
+            continue
+        uv = project(cam, Xc[sel])
+        inside = np.isfinite(uv).all(1) & (uv[:, 0] >= 0) & (uv[:, 0] < cam.width) & (uv[:, 1] >= 0) & \
+            (uv[:, 1] < cam.height)
+        sel, uv = sel[inside], uv[inside]
+        dh, dw = d.shape
+        j = np.clip((uv[:, 0] * dw / cam.width).astype(int), 0, dw - 1)
+        i = np.clip((uv[:, 1] * dh / cam.height).astype(int), 0, dh - 1)
+        z, dm, r = Xc[sel, 2], d[i, j], rel[i, j]
+        measured[sel[r & (z <= dm * 1.03 + 0.05)]] += 1
+        empty[sel[r & (z < 0.9 * dm - 0.10)]] += 1
+        covers[sel[r & own[i, j] & (z < 0.97 * dm - 0.05)]] += 1
+    return measured, empty, covers
+
+
+def needles(arr, rows):
+    """True for the needle-shaped Gaussians among rows, by the rule of CLEAN_SPLAT's
+    remove_needle_gaussians.py (parts the capture saw only from far or at a low angle train into
+    long thin Gaussians: streaks and starbursts away from the capture path)."""
+    if not all(f"scale_{k}" in arr.dtype.names for k in range(3)):
+        return np.zeros(len(rows), bool)
+    with np.errstate(over="ignore", invalid="ignore"):
+        longest = np.exp(np.max(np.stack([arr[f"scale_{k}"] for k in range(3)], 1), 1).astype(np.float64))
+        finite = np.isfinite(longest)
+        median = float(np.median(longest[finite])) if finite.any() else 0.0
+        s = np.sort(np.exp(np.stack([arr[f"scale_{k}"][rows] for k in range(3)], 1).astype(np.float64)), 1)
+        return (s[:, 2] > NEEDLE_LENGTH * median) & (s[:, 2] > NEEDLE_RATIO * s[:, 1])
+
+
+def scale_opacity(arr, rows, factor):
+    """Multiply the opacity (stored as a logit) of arr[rows] by factor (0-1)."""
+    if "opacity" not in arr.dtype.names:
+        return
+    a = 1.0 / (1.0 + np.exp(-arr["opacity"][rows].astype(np.float64)))
+    a = np.clip(a * factor, 1e-4, 1 - 1e-6)
+    arr["opacity"][rows] = np.log(a / (1 - a))
+
+
+def tighten_and_blend(names, data, info, A, tighten, blend, areas, home=None):
+    """The Gaussians each area keeps: its own (ownership), less (tighten) those that would cover a
+    surface a neighbour shows, seen from that neighbour's views (one splat's version of a wall,
+    door or object in front of the other's: a misplaced surface, or an object moved between the
+    captures), those in space a neighbour's LiDAR saw through where its own LiDAR found no surface,
+    the large ones that reach over a neighbour's surfaces past the seam, the few it keeps in a cell
+    a neighbour keeps most of (MINORITY_SHARE), and those seen by no area inside a neighbour's part;
+    plus (blend > 0) its Gaussians past the seam, within blend metres of its part and where its
+    views score at least BLEND_MIN_SHARE, with their opacity fading out over that width. Returns
+    ({area: kept rows}, {area: their site-frame centres}, {area: counts})."""
+    from scipy.spatial import cKDTree
+    terr = territory([info[n]["centres"][(info[n]["owner"] == n) & info[n]["seen"]] for n in names])
+    views = {n: surface_views(areas[n], terr, i, ids=(home or {}).get(n)) for i, n in enumerate(names)} \
+        if tighten else {}
+    kept, kept_xyz, stats = {}, {}, {}
+    for i, n in enumerate(names):
+        f, arr = info[n], data[n]
+        own = f["owner"] == n
+        st = {"covers": 0, "empty": 0, "reach": 0, "needles": 0, "minority": 0, "unseen_elsewhere": 0, "blended": 0}
+        if tighten:
+            unseen = np.nonzero(own & ~f["seen"])[0]
+            drop = unseen[others_only(terr, f["centres"][unseen], i)]
+            own[drop] = False
+            st["unseen_elsewhere"] = int(len(drop))
+            # a few Gaussians in a cell a neighbour keeps most of: specks of this area's version
+            seen_own = np.nonzero(own & f["seen"])[0]
+            uk, counts = terr
+            keys = cell_keys(f["centres"][seen_own].astype(np.float64), TERRITORY_CELL)
+            c = counts[np.minimum(np.searchsorted(uk, keys), len(uk) - 1)]
+            few = c[:, i] < MINORITY_SHARE * c.sum(1)
+            own[seen_own[few]] = False
+            st["minority"] = int(few.sum())
+        blended = np.zeros(0, int)
+        if blend > 0:  # owned by a neighbour (not the ones tightening just removed)
+            cand = np.nonzero((f["owner"] != n) & f["seen"] & (f["share"] >= BLEND_MIN_SHARE))[0]
+            mine = terr[1][:, i] > 0
+            if len(cand) and mine.any():
+                tree = cKDTree(key_centres(terr[0][mine], TERRITORY_CELL))
+                d = tree.query(f["centres"][cand].astype(np.float64), distance_upper_bound=blend + TERRITORY_CELL)[0]
+                fade = 1.0 - np.maximum(d - 0.5 * TERRITORY_CELL, 0.0) / blend
+                ok = np.isfinite(d) & (fade > 0.05)
+                blended, fade = cand[ok], fade[ok]
+        rows = np.concatenate([np.nonzero(own)[0], blended])
+        fades = np.concatenate([np.ones(int(own.sum())), fade if len(blended) else np.zeros(0)])
+        if tighten and len(rows):
+            measured, empty, covers = (np.zeros(len(rows), np.int32) for _ in range(3))
+            xyz = f["centres"][rows]
+            for m in f["neighbours"]:
+                me, em, co = neighbour_evidence(areas[m], xyz, views[m])
+                measured += me
+                empty += em
+                covers += co
+            enough = lambda k: (k >= EMPTY_VIEWS) & (k >= EMPTY_SHARE * measured)  # noqa: E731
+            cov = enough(covers) & f["seen"][rows]
+            emp = enough(empty) & (f["on_own"][rows] == 0) & f["seen"][rows] & ~cov
+            reach = reaches_across(arr, A, f["centres"], rows, terr, i) & ~cov & ~emp
+            ndl = needles(arr, rows) & ~cov & ~emp & ~reach
+            st["covers"], st["empty"], st["reach"], st["needles"] = \
+                int(cov.sum()), int(emp.sum()), int(reach.sum()), int(ndl.sum())
+            ok = ~(cov | emp | reach | ndl)
+            rows, fades = rows[ok], fades[ok]
+        order = np.argsort(rows, kind="stable")
+        rows, fades = rows[order], fades[order]
+        out = arr[rows]
+        soft = np.nonzero(fades < 1.0)[0]
+        st["blended"] = int(len(soft))
+        scale_opacity(out, soft, fades[soft])
+        kept[n], kept_xyz[n], stats[n] = out, f["centres"][rows], st
+    return kept, kept_xyz, stats
+
+
+def assemble(site_dir, splats, out_dir, seed=0, color_match="local", tighten=True, blend=BLEND_WIDTH):
     """splats: {area name: PLY path}. Writes the owned Gaussians per area, site.ply and per-level
-    files to out_dir; returns the report. color_match: local, global or off (see the module doc)."""
+    files to out_dir; returns the report. color_match: local, global or off; tighten: remove
+    outliers next to the neighbours; blend: width of the cross-fade at the seams (m, 0: a hard
+    cut). See the module doc."""
     t0 = time.time()
     rng = np.random.default_rng(seed)
     with open(os.path.join(site_dir, ms.SITE_FILE)) as f:
@@ -538,7 +860,14 @@ def assemble(site_dir, splats, out_dir, seed=0, color_match="local"):
         w = np.array(list(weights[n].values()))
         if len(w):
             log(f"{n}: {np.mean(w < 0.5):.0%} of its views were taken among another area's cameras (weighted down)")
-    kept, kept_xyz, samples, report_areas = {}, {}, {}, {}
+    visitors, ends = visitor_frames(areas, weights, names)
+    home = {m: [i for i in areas[m].reg_ids if i not in visitors.get(m, ())] or list(areas[m].reg_ids) for m in names}
+    for n in names:
+        if visitors[n]:
+            log(f"{n}: its first {ends[n][0]} and last {ends[n][1]} frames were taken in a neighbour's space; they "
+                f"count only for surfaces they saw from much closer than the neighbour's own frames, and what only "
+                f"they saw is otherwise left out")
+    info, samples, report_areas = {}, {}, {}
     for n in names:
         arr = data[n]
         centres = (np.stack([arr["x"], arr["y"], arr["z"]], 1).astype(np.float64) @ A_all).astype(np.float32)
@@ -547,14 +876,45 @@ def assemble(site_dir, splats, out_dir, seed=0, color_match="local"):
         if n not in cands:
             cands.append(n)
         S = np.zeros((len(arr), len(cands)), np.float32)
+        near = np.full((len(arr), len(cands)), np.inf, np.float32)  # closest own-part view of each area
+        on_surf = np.zeros((len(arr), len(cands)), np.uint16)  # its own-part views that measured a surface there
+        empty_at = np.zeros((len(arr), len(cands)), np.uint16)  # ... that saw through the place
         t1 = time.time()
         for k, m in enumerate(cands):
-            S[finite, k] = view_scores(areas[m], centres[finite], rng, weights.get(m))
+            sc, _, em, on_surface, nr = view_scores(areas[m], centres[finite], rng, weights.get(m), evidence=True,
+                                                    ids=home[m], nearest=True)
+            S[finite, k], near[finite, k], on_surf[finite, k], empty_at[finite, k] = sc, nr, on_surface, em
+        on_own = on_surf[:, cands.index(n)].copy()  # where it lies on a surface its own LiDAR measured
+        # A session's frames in a neighbour's space count only where they saw a surface that the
+        # other areas' own frames measured in the same place (not a moved object or a misplaced copy)
+        # from much closer than any of those frames (e.g. the floor under where the session started):
+        # there they are the best views. Elsewhere they score nothing, and what only they saw is left out.
+        visitor_only = np.zeros(len(arr), bool)
+        home_n = S[:, cands.index(n)].copy()
+        for k, m in enumerate(cands):
+            if not visitors[m]:
+                continue
+            vs, vn = view_scores(areas[m], centres[finite], rng, weights.get(m), ids=sorted(visitors[m]), nearest=True)
+            others = [c for c in range(len(cands)) if c != k]
+            if others:
+                closest_other = near[finite][:, others].min(1)
+                agrees = (on_surf[finite][:, others].sum(1) >= 1) & (empty_at[finite][:, others].sum(1) == 0)
+            else:
+                closest_other, agrees = np.full(len(vs), np.inf, np.float32), np.ones(len(vs), bool)
+            closer = (vs > 0) & (vn < VISITOR_CLOSER * closest_other) & agrees
+            S[finite, k] += np.where(closer, vs, 0.0).astype(np.float32)
+            if m == n:
+                visitor_only[finite] = (vs > 0) & ~closer & (home_n[finite] <= 0)
         owner = np.array(cands)[np.argmax(S, 1)]
-        owner[S.max(1) <= 0] = n
+        seen = S.max(1) > 0
+        owner[~seen] = n
+        owner[visitor_only] = ""
+        mine = S[:, cands.index(n)]
+        best_other = np.max(np.where(np.array(cands)[None] == n, 0.0, S), 1) if len(cands) > 1 else np.zeros(len(arr))
+        info[n] = {"centres": centres, "owner": owner, "seen": seen, "on_own": on_own,
+                   "neighbours": [m for m in cands if m != n],
+                   "share": (mine / np.maximum(mine + best_other, 1e-12)).astype(np.float32)}
         keep = owner == n
-        kept[n] = arr[keep]
-        kept_xyz[n] = centres[keep]
         rgb = dc_color(arr) if color_match != "off" else None
         if rgb is not None:
             # color carriers this area and a neighbour both see, to compare the two splats' colors
@@ -566,12 +926,31 @@ def assemble(site_dir, splats, out_dir, seed=0, color_match="local"):
                         sel = np.sort(rng.choice(sel, COLOR_SAMPLES, replace=False))
                     samples[(n, m)] = (centres[sel].astype(np.float64), rgb[sel])
         given = {m: int((owner == m).sum()) for m in cands if m != n and (owner == m).any()}
-        report_areas[n] = {"input": os.path.abspath(splats[n]), "gaussians": int(len(arr)), "kept": int(keep.sum()),
-                           "given_to": given, "unseen_kept": int((S.max(1) <= 0).sum()),
+        report_areas[n] = {"input": os.path.abspath(splats[n]), "gaussians": int(len(arr)), "owned": int(keep.sum()),
+                           "given_to": given, "unseen": int((~seen & ~visitor_only).sum()),
+                           "visitor_frames": len(visitors[n]), "seen_only_from_visitor_frames": int(visitor_only.sum()),
                            "level": site["areas"][n].get("level", 0)}
-        log(f"{n}: keeps {keep.sum():,} of {len(arr):,} Gaussians ({keep.mean():.0%}); "
+        log(f"{n}: owns {keep.sum():,} of {len(arr):,} Gaussians ({keep.mean():.0%}); "
             + (", ".join(f"{v:,} owned by {m}" for m, v in given.items()) or "none owned by other areas")
-            + f"; {report_areas[n]['unseen_kept']:,} seen by no area stay [{time.time() - t1:.0f} s]")
+            + (f"; {visitor_only.sum():,} seen only from its frames in a neighbour's space (and not from much "
+               f"closer) left out" if visitors[n] else "")
+            + f"; {report_areas[n]['unseen']:,} seen by no area [{time.time() - t1:.0f} s]")
+    t1 = time.time()
+    kept, kept_xyz, stats = tighten_and_blend(names, data, info, A_all, tighten, blend, areas, home)
+    del info
+    for n in names:
+        st, r = stats[n], report_areas[n]
+        r.update({"kept": int(len(kept[n])), "blended": st["blended"],
+                  "removed": {k: st[k] for k in ("covers", "empty", "reach", "needles", "minority", "unseen_elsewhere")}})
+        removed = sum(r["removed"].values())
+        log(f"{n}: keeps {len(kept[n]):,}" + (f", {st['blended']:,} of them fading out within {blend:g} m past "
+                                             f"the seam" if blend > 0 else "")
+            + (f"; removed {removed:,}: {st['needles']:,} needles (streaks), {st['covers']:,} in front of a "
+               f"neighbour's own surfaces as its views saw them, {st['empty']:,} more in space its LiDAR saw "
+               f"through, {st['reach']:,} large ones reaching over its surfaces, {st['minority']:,} specks in "
+               f"cells it keeps most of, {st['unseen_elsewhere']:,} seen by no area inside its part"
+               if tighten else ""))
+    log(f"seams tightened and blended [{time.time() - t1:.0f} s]")
     color_report = {"mode": "off"}
     if color_match != "off":
         t1 = time.time()
@@ -615,6 +994,11 @@ def main():
     ap.add_argument("--color-match", choices=("local", "global", "off"), default="local",
                     help="Match the areas' colors: a gain per area and, with local (default), a "
                          "correction where they meet that fades out by 1.5 m; off keeps the trained colors")
+    ap.add_argument("--blend", type=float, default=BLEND_WIDTH, metavar="METRES",
+                    help=f"Cross-fade the areas over this width past each seam (default {BLEND_WIDTH:g}; 0: hard cut)")
+    ap.add_argument("--no-tighten", action="store_true",
+                    help="Keep the outliers next to the neighbours (in space a neighbour's LiDAR saw through, "
+                         "large Gaussians reaching across a seam, unseen ones inside a neighbour's part)")
     args = ap.parse_args()
     splats = {}
     for s in args.splat:
@@ -629,7 +1013,8 @@ def main():
                 splats[n] = found[0]
     if not splats:
         sys.exit(f"{TAG} no splats given (--splat AREA=PLY or --splats DIR)")
-    assemble(args.site, splats, args.output, color_match=args.color_match)
+    assemble(args.site, splats, args.output, color_match=args.color_match, tighten=not args.no_tighten,
+             blend=max(args.blend, 0.0))
 
 
 if __name__ == "__main__":
