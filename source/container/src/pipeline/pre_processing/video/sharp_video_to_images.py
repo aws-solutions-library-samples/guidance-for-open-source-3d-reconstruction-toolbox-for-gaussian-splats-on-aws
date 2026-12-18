@@ -115,7 +115,17 @@ def extract_sharp_frames(
                 src = os.path.join(source_dir, file)
                 dst = os.path.join(output_dir, file)
                 os.rename(src, dst)
-            
+
+            # sharp-frame-extractor decodes with PyAV, which ignores the video's display
+            # rotation, so a phone's portrait (or turned-over landscape) video gives frames
+            # as stored, on their side or upside down. Turn them upright, as the OpenCV-based
+            # extractors do; RotatePortraitImages then finds nothing left to turn.
+            try:
+                from rotate_portrait_images import turn_frames_upright
+                turn_frames_upright(video_path, output_dir, frames_as_stored=True, log=logging.info)
+            except Exception as e:  # frames stay as extracted; RotatePortraitImages checks again
+                logging.warning(f"Could not turn the frames upright ({e})")
+
             import shutil
             shutil.rmtree(temp_dir)
             if trimmed_path and os.path.exists(trimmed_path):

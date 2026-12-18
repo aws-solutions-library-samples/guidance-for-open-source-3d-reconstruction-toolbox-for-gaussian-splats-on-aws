@@ -384,7 +384,7 @@ curl -s https://checkip.amazonaws.com
 - **Post Processing:**
     - **Crop output bounds:** (boolean), whether to crop gaussians that are outliers.
     - **Crop mode:** (string), mode to use for cropping the gaussian scene. Options include environment and rigid_object.
-    - **Clean splat:** (boolean), whether to remove floating/outlier Gaussians from the splat using `splat-transform --filter-floaters`. This removes isolated clusters of Gaussians that are disconnected from the main scene.
+    - **Clean splat:** (boolean), whether to remove noise from the splat in two steps. First `splat-transform -N --filter-floaters=0.05,0.5,0.05` removes faint floaters away from solid surfaces (voxel size 0.05, raised for large scenes; a voxel counts as solid at opacity 0.5; a Gaussian is kept if it adds at least 0.05 to a solid voxel). Then `post_processing/remove_needle_gaussians.py` removes needle-shaped Gaussians, the spiky starbursts and streaks you see when you look away from the capture path: Gaussians whose longest axis is more than 8 times the middle one and more than 3.4 times the splat's median longest axis (about 3 cm on a metric AtlasMobile scan). Real thin objects such as cables and poles are needles too and can get thinner.
         - Valid values: `"true"`, `"false"`
         - Default: `"false"`
     - **Enable spz output:** (boolean), whether to output a compressed .spz file.

@@ -50,7 +50,7 @@ class SharedState:
     def __init__(self):
         # !!! vvv COMPLETE BELOW vvv !!!
         self.aws_region = "us-east-1"
-        self.stack_unique_id = "y21dd8zs"
+        self.stack_unique_id = ""
         # !!! ^^^ COMPLETE ABOVE ^^^ !!!
         self.stack_unique_id = os.environ.get('STACK_UNIQUE_ID', self.stack_unique_id)
         self.s3_bucket = f"3dgs-bucket-{self.stack_unique_id}"

@@ -134,12 +134,14 @@ def extractor_video(video, work_dir, total_frames):
     Keyframe numbers are frame indices, so they apply to the original video unchanged.
     Falls back to the input if the copy cannot be made or has a different frame count."""
     try:
+        # JSON, not csv: with a display matrix (a phone's portrait video) csv prints
+        # "3840," and the width check was skipped.
         probe = subprocess.run(  # nosemgrep: dangerous-subprocess-use-audit
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
-             "-show_entries", "stream=width", "-of", "csv=p=0", video],
+             "-show_entries", "stream=width", "-of", "json", video],
             capture_output=True, text=True, timeout=60)
-        coded_width = int(probe.stdout.strip().splitlines()[0])
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as e:
+        coded_width = int(json.loads(probe.stdout)["streams"][0]["width"])
+    except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError) as e:
         log.warning(f"Could not read the video width ({e}); running the extractor on the input")
         return video
     if coded_width % EXTRACTOR_WIDTH_ALIGN == 0:

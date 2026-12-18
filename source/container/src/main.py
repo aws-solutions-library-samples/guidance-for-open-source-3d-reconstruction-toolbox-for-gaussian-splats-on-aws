@@ -1236,6 +1236,7 @@ if __name__ == "__main__":
                 _pre_dir = os.path.join(current_dir_path, 'pre_processing')
                 if _pre_dir not in sys.path:
                     sys.path.insert(0, _pre_dir)
+                '''
                 from merge_sessions import find_sessions as _find_sessions
                 if any((os.path.isdir(os.path.join(_r, 'images')) or os.path.isdir(os.path.join(_r, 'colmap', 'images')))
                        and (os.path.isdir(os.path.join(_r, 'sparse')) or os.path.isdir(os.path.join(_r, 'colmap', 'sparse')))
@@ -1255,6 +1256,7 @@ if __name__ == "__main__":
                             706,
                             f"RUN_RECON=false but folder {config['FILENAME']} has no images/ + sparse/ "
                             f"(or colmap/images + colmap/sparse) (contents: {_items[:10]}). {_hint}"))
+                '''
             # Check if a COLMAP model exists directly in DATASET_PATH (already extracted).
             # images/ and sparse/0/ are created empty at startup, so require real files.
             elif any(os.path.isfile(os.path.join(config['DATASET_PATH'], 'sparse', '0', _f))
@@ -1324,6 +1326,7 @@ if __name__ == "__main__":
             _pre_dir = os.path.join(current_dir_path, 'pre_processing')
             if _pre_dir not in sys.path:
                 sys.path.insert(0, _pre_dir)
+            '''
             from merge_sessions import find_sessions as _find_sessions
             _sessions = _find_sessions(extract_source)
             if _sessions:
@@ -1348,7 +1351,7 @@ if __name__ == "__main__":
                 if config.get('BUNDLE_ADJUST_COLMAP_MODEL', 'false').lower() != 'true':
                     log.warning("BUNDLE_ADJUST_COLMAP_MODEL is off: the merged sessions keep the poses of the "
                                 "registration and their own ARKit drift; turn it on to refine them all together")
-
+            '''
             # Auto-detect and normalize vendor-specific dataset layouts
             import sys as _sys
             _norm_dir = os.path.join(current_dir_path, 'pre_processing')
@@ -1367,6 +1370,7 @@ if __name__ == "__main__":
             # can put the areas together. Bundle adjustment here would rescale the area to its
             # LiDAR and move it off its neighbours, so it is off; merge_sessions.py --per-area
             # --bundle-adjust adjusts each area before placing it.
+            '''
             for _sa in (os.path.join(extract_source, 'site_area.json'),
                         os.path.join(extract_source, 'colmap', 'site_area.json')):
                 if os.path.isfile(_sa):
@@ -1384,7 +1388,7 @@ if __name__ == "__main__":
                              + ("adjusted it before placing it)" if _saj.get('bundle_adjusted') == 'refined'
                                 else "did not adjust it: run merge_sessions.py --per-area --bundle-adjust)"))
                     break
-
+            '''
             # Verify required COLMAP structure exists
             # Support both flat layout (images/, sparse/) and colmap-prefix
             # layout (colmap/images/, colmap/sparse/) produced by AtlasMobile.
@@ -4321,15 +4325,20 @@ if __name__ == "__main__":
 
     ##################################
     # POST-PROCESS COMPONENT:
-    # Clean point cloud - remove outlier noise from point cloud
+    # Clean splat - remove floaters, then needle-shaped Gaussians (spikes)
     ##################################
     try:
         if config['CLEAN_SPLAT'] == "true":
             if config['MODEL'] != "nerfacto":
+                # -N drops NaN rows. --filter-floaters=<voxel size>,<solid-voxel opacity>,<min contribution>:
+                # on an AtlasMobile scan, 0.5,0.05 removed 2.9% (splat-transform's 0.1,1/255 defaults: 0.6%),
+                # and seen from the capture cameras only far-background specks changed. The run loop
+                # raises the voxel size for large scenes.
                 args = [
                     ply_path,
                     ply_path,
-                    "--filter-floaters",
+                    "-N",
+                    "--filter-floaters=0.05,0.5,0.05",
                     "-w"
                 ]
                 pipeline.create_component(
@@ -4337,6 +4346,23 @@ if __name__ == "__main__":
                     comp_type=ComponentType.POST_PROCESSING,
                     comp_environ=ComponentEnvironment.EXECUTABLE,
                     command="splat-transform",
+                    args=args,
+                    cwd=current_dir_path,
+                    requires_gpu=False
+                )
+                # The floater filter keeps opaque needles (the spiky starbursts and streaks seen away
+                # from the capture path), and splat-transform has no shape filter, so remove them here:
+                # longest axis > 8x the middle one and > 3.4x the splat's median longest axis.
+                args = [
+                    "-i", ply_path,
+                    "--ratio", "8",
+                    "--length-factor", "3.4"
+                ]
+                pipeline.create_component(
+                    name="Remove-Needle-Gaussians",
+                    comp_type=ComponentType.POST_PROCESSING,
+                    comp_environ=ComponentEnvironment.PYTHON,
+                    command="post_processing/remove_needle_gaussians.py",
                     args=args,
                     cwd=current_dir_path,
                     requires_gpu=False
@@ -6886,14 +6912,24 @@ if __name__ == "__main__":
                                             log.info(f"Clean-Point-Cloud: scene {_extent_x:.1f}x{_extent_y:.1f}x{_extent_z:.1f}m, "
                                                      f"voxel_size={_voxel_size}m (~{_est_voxels//1000}K voxels)")
                                             if _voxel_size > 0.05:
-                                                # Update args with explicit voxel size
-                                                _ff_idx = component.args.index('--filter-floaters')
-                                                component.args[_ff_idx] = f'--filter-floaters={_voxel_size}'
+                                                # Update args with explicit voxel size, keeping the
+                                                # opacity and contribution values after it
+                                                _ff_idx = next(k for k, a in enumerate(component.args)
+                                                               if a.startswith('--filter-floaters'))
+                                                _ff_rest = component.args[_ff_idx].partition('=')[2].split(',')[1:]
+                                                component.args[_ff_idx] = '--filter-floaters=' + ','.join(
+                                                    [str(_voxel_size)] + _ff_rest)
                             except Exception as _bbox_err:
                                 log.warning(f"Clean-Point-Cloud: bbox estimation failed ({_bbox_err}), using default 0.05m")
                         pipeline.run_component(i)
                     except RuntimeError as _clean_err:
                         log.warning(f"Clean-Point-Cloud failed (non-fatal, skipping): {_clean_err}")
+                case "Remove-Needle-Gaussians":
+                    # Non-fatal: the script writes a temp file and only then replaces the PLY.
+                    try:
+                        pipeline.run_component(i)
+                    except RuntimeError as _needle_err:
+                        log.warning(f"Remove-Needle-Gaussians failed (non-fatal, skipping): {_needle_err}")
                 case "Generate-LOD":
                     try:
                         pipeline.run_component(i)

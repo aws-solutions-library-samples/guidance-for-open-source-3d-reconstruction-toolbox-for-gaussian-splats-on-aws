@@ -962,7 +962,7 @@ COPY ./src/pipeline/pre_processing/autoscale_dataset.py \
      ./src/pipeline/pre_processing/normalize_dataset.py \
      ./src/pipeline/pre_processing/calibrate_rig.py \
      ./src/pipeline/pre_processing/bundle_adjust_model.py \
-     ./src/pipeline/pre_processing/merge_sessions.py \
+     #./src/pipeline/pre_processing/merge_sessions.py \
      ./src/pipeline/pre_processing/fuse_depth_points.py \
      ./src/pipeline/pre_processing/normal_priors.py \
      ./src/pipeline/pre_processing/mono_normals.py \
@@ -980,6 +980,7 @@ COPY ./src/pipeline/post_processing/rotate_splat.py \
      ./src/pipeline/post_processing/refine_center_object.py \
      ./src/pipeline/post_processing/coordinate_systems.py \
      ./src/pipeline/post_processing/remove_ply_comments.py \
+     ./src/pipeline/post_processing/remove_needle_gaussians.py \
      ./src/pipeline/post_processing/clean_point_cloud.py \
      ./src/pipeline/post_processing/extract_video_thumbnail.py \
      ./src/pipeline/post_processing/images_to_video.py \
@@ -988,7 +989,7 @@ COPY ./src/pipeline/post_processing/rotate_splat.py \
      ./src/pipeline/post_processing/create_collision_mesh.py \
      ./src/pipeline/post_processing/generate_collision.py \
      ./src/pipeline/post_processing/generate_lod.py \
-     ./src/pipeline/post_processing/assemble_site.py \
+     #./src/pipeline/post_processing/assemble_site.py \
      ./src/pipeline/post_processing/extract_mesh.py \
      ./src/pipeline/post_processing/extract_mesh_gs.py \
      ./src/pipeline/post_processing/mesh_extraction_cameras.py \
