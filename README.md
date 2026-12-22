@@ -180,7 +180,7 @@ The following table provides a sample cost breakdown for deploying this Guidance
 | Amazon SNS         | Email notifications, 1 per request                                               | $0.01/month       |
 | Parameter Store    | Store 1 param                                                                    | $0.01/month       |
 | Amazon CloudWatch  | Metrics, 1GB                                                                     | $0.50/month       |
-| AWS CodeBuild      | Optional, $0.005 per minute, 100min free, only need build once, takes ~60mn      | -                 |
+| AWS CodeBuild      | Optional, build.general1.xlarge at $0.0798 per minute, only need build once, takes ~90 min (~$7.20 per build) | -                 |
 | Amazon ECS/Batch   | num_instance=1, num_hours_per_job=1, ml.g5.4xlarge, Volume_size_in_GB_per_job=15 | $68.00/month      |
 | **TOTAL**          | (est. 100 requests)                                                              | **$73.33/month**  |
 

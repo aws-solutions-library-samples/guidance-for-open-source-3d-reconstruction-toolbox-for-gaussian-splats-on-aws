@@ -71,7 +71,9 @@ class ContainerDeploymentCodeBuild(Construct):
             environment=codebuild.BuildEnvironment(
                 build_image=codebuild.LinuxBuildImage.STANDARD_7_0,
                 privileged=True,
-                compute_type=codebuild.ComputeType.LARGE
+                # 48 vCPUs / 92 GB: the CUDA extension builds need far more than the
+                # 15 GB of LARGE, which runs out of memory in gsplat (exit 137)
+                compute_type=codebuild.ComputeType.X_LARGE
             ),
             environment_variables={
                 "AWS_ACCOUNT_ID": codebuild.BuildEnvironmentVariable(value=env.account),
@@ -97,7 +99,7 @@ class ContainerDeploymentCodeBuild(Construct):
                         "commands": [
                             "echo Building Docker image...",
                             "cd build_context",
-                            "docker build --build-arg CODE_PATH=$CODE_PATH --build-arg MODEL_PATH=$MODEL_PATH -t $ECR_REPO_NAME:latest .",
+                            "docker build --build-arg CODE_PATH=$CODE_PATH --build-arg MODEL_PATH=$MODEL_PATH --build-arg NINJA_JOBS=12 --build-arg COLMAP_JOBS=8 --build-arg MAX_JOBS=12 -t $ECR_REPO_NAME:latest .",
                             "docker tag $ECR_REPO_NAME:latest $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPO_NAME:latest"
                         ]
                     },
@@ -110,7 +112,7 @@ class ContainerDeploymentCodeBuild(Construct):
                     }
                 }
             }),
-            timeout=Duration.hours(3)
+            timeout=Duration.hours(4)
         )
 
         docker_asset.grant_read(build_project)

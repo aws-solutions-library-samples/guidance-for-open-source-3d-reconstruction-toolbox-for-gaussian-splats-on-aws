@@ -64,11 +64,28 @@ ARG ONNXRUNTIME_VERSION=1.32.0
 ARG ONNXRUNTIME_PKG=onnxruntime-linux-x64-gpu_cuda13-1.32.0
 ARG ONNXRUNTIME_SHA256=335f58026f622ef733e5b13ca5d023e84678194efe44f6e79d60327584d69aa6
 
-# Only build for supported GPU architectures
-# G4dn=7.5, P4d=8.0, g5=8.6, g6/g6e=8.9
-ENV TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 8.9"
-ENV TCNN_CUDA_ARCHITECTURES=75;80;86;89
-ENV NINJA_JOBS=1
+# Only build for the GPU architectures the Batch queues and SageMaker instance types use:
+# g5=8.6 (A10G), g6/g6e=8.9 (L4, L40S). Each extra architecture multiplies the CUDA compile
+# time and memory; gsplat's heaviest kernels take tens of minutes per architecture. For
+# G4dn (7.5) or P4d (8.0), build with e.g.
+#   --build-arg TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 8.9" --build-arg TCNN_CUDA_ARCHITECTURES="75;80;86;89"
+ARG TORCH_CUDA_ARCH_LIST="8.6 8.9"
+ARG TCNN_CUDA_ARCHITECTURES="86;89"
+ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
+ENV TCNN_CUDA_ARCHITECTURES=${TCNN_CUDA_ARCHITECTURES}
+# Build parallelism (build time only, not set in the final image). The defaults suit a
+# small local Docker machine; the CodeBuild buildspec raises them on its larger host.
+#   NINJA_JOBS  - Ceres, OpenEXR, OpenImageIO
+#   COLMAP_JOBS - COLMAP (with Caspar) needs the most memory per compile job
+#   MAX_JOBS    - PyTorch CUDA extensions (tiny-cuda-nn, gsplat, 3DGRUT, NeRFICG). Unset,
+#                 PyTorch runs about one job per CPU core, which ran an 8-vCPU/15 GB
+#                 CodeBuild host out of memory in gsplat
+#   NVCC_APPEND_FLAGS - "--threads 2" lets nvcc compile both architectures of a file in
+#                 parallel; the slowest gsplat files otherwise set the build time
+ARG NINJA_JOBS=1
+ARG COLMAP_JOBS=1
+ARG MAX_JOBS
+ARG NVCC_APPEND_FLAGS="--threads 2"
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/cuda/lib
 ENV PATH=/usr/local/cuda-${CUDA_VERSION}/bin:${PATH}
 ENV LD_LIBRARY_PATH=/usr/local/cuda-${CUDA_VERSION}/lib64:${LD_LIBRARY_PATH}
@@ -312,13 +329,17 @@ RUN git clone https://github.com/nerfstudio-project/gsplat.git --recursive \
     && sed -i '/os.environ\["MASTER_ADDR"\] = "localhost"/s/^/# /' gsplat/distributed.py \
     && sed -i '/os.environ\["MASTER_PORT"\] = str(_find_free_port())/s/^/# /' gsplat/distributed.py \
     && sed -i 's/point_indices = self\.parser\.point_indices\[image_name\]/point_indices = self.parser.point_indices.get(image_name, np.array([], dtype=np.int32))/' examples/datasets/colmap.py \
-    && python setup.py build_ext --inplace \
+    # No separate "python setup.py build_ext --inplace": the editable install below compiles
+    # the CUDA extension itself (in its own build directory), so building it first as well
+    # compiled gsplat twice.
     # Editable install in setuptools "compat" mode: a .pth file adds the repo to sys.path,
     # like the old "setup.py develop". The newer default (an import hook, used by
     # "setup.py develop" too since torch pulls in setuptools >= 77) loses to the repo
     # folder /opt/ml/code/gsplat on PYTHONPATH, which Python then imports as an empty
     # namespace package ("cannot import name ... from 'gsplat' (unknown location)").
     && pip install --no-build-isolation -e . --config-settings editable_mode=compat \
+    # Fail the build if the compiled extension is missing (gsplat would otherwise JIT-compile it at job start)
+    && ls ${CODE_PATH}/gsplat/gsplat/csrc*.so \
     # Fail the build if gsplat doesn't resolve to the real package (no CUDA is loaded)
     && cd / && PYTHONPATH=/opt/gsplat_pycolmap:${PYTHONPATH} python -c "import importlib.util as u, sys; o=getattr(u.find_spec('gsplat'), 'origin', None); print('gsplat resolves to:', o); sys.exit(0 if o == '${CODE_PATH}/gsplat/gsplat/__init__.py' else 1)" \
     && cd ${CODE_PATH}/gsplat \
@@ -437,7 +458,7 @@ RUN wget -q https://github.com/colmap/colmap/releases/download/deps-onnxruntime-
 RUN wget https://github.com/colmap/colmap/archive/refs/tags/${COLMAP_VERSION}.zip \
     && unzip ${COLMAP_VERSION}.zip && rm ${COLMAP_VERSION}.zip \
     && cd colmap-${COLMAP_VERSION}/ && mkdir build && cd build \
-    && cmake .. -GNinja -DCMAKE_CUDA_ARCHITECTURES="${TCNN_CUDA_ARCHITECTURES}" -DCASPAR_ENABLED=ON -DCUDA_ENABLED=ON -DONNX_ENABLED=ON -DFETCHCONTENT_SOURCE_DIR_ONNXRUNTIME=/opt/onnxruntime -DMARCH_NATIVE=OFF -DCMAKE_PREFIX_PATH=/usr/local -Dcudss_DIR=/usr/lib/x86_64-linux-gnu/libcudss/13/cmake/cudss && ninja -j${NINJA_JOBS} install \
+    && cmake .. -GNinja -DCMAKE_CUDA_ARCHITECTURES="${TCNN_CUDA_ARCHITECTURES}" -DCASPAR_ENABLED=ON -DCUDA_ENABLED=ON -DONNX_ENABLED=ON -DFETCHCONTENT_SOURCE_DIR_ONNXRUNTIME=/opt/onnxruntime -DMARCH_NATIVE=OFF -DCMAKE_PREFIX_PATH=/usr/local -Dcudss_DIR=/usr/lib/x86_64-linux-gnu/libcudss/13/cmake/cudss && ninja -j${COLMAP_JOBS} install \
     # Fallback runtime path in case COLMAP's install step leaves libonnxruntime out of /usr/local/lib
     && echo /opt/onnxruntime/lib > /etc/ld.so.conf.d/onnxruntime.conf && ldconfig \
     && (! ldd "$(command -v colmap)" | grep "not found") \
