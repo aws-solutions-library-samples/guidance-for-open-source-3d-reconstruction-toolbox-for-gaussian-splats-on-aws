@@ -265,14 +265,16 @@ resource "aws_codebuild_project" "docker_build" {
   count              = var.enable_code_build_container_build == "true" ? 1 : 0
   name               = "docker-build-${local.repo_name}"
   service_role       = aws_iam_role.codebuild_role[0].arn
-  build_timeout      = 180
+  build_timeout      = 240
 
   artifacts {
     type = "NO_ARTIFACTS"
   }
 
   environment {
-    compute_type                = "BUILD_GENERAL1_LARGE"
+    # 48 vCPUs / 92 GB: the CUDA extension builds need far more than the
+    # 15 GB of LARGE, which runs out of memory in gsplat (exit 137)
+    compute_type                = "BUILD_GENERAL1_XLARGE"
     image                       = "aws/codebuild/standard:7.0"
     type                        = "LINUX_CONTAINER"
     privileged_mode             = true
@@ -315,7 +317,7 @@ resource "aws_codebuild_project" "docker_build" {
         build = {
           commands = [
             "echo Building Docker image...",
-            "docker build --build-arg CODE_PATH=$CODE_PATH --build-arg MODEL_PATH=$MODEL_PATH -t $ECR_REPO_NAME:latest .",
+            "docker build --build-arg CODE_PATH=$CODE_PATH --build-arg MODEL_PATH=$MODEL_PATH --build-arg NINJA_JOBS=12 --build-arg COLMAP_JOBS=8 --build-arg MAX_JOBS=12 -t $ECR_REPO_NAME:latest .",
             "docker tag $ECR_REPO_NAME:latest $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPO_NAME:latest"
           ]
         }
